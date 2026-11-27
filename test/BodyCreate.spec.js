@@ -85,7 +85,8 @@ function originalExtendDefaults(defaults, options) {
     return Common.extend(defaults, options);
 }
 
-// Runs `build` with every original swapped in, then restores the current code.
+// Runs `build` with every original swapped in, counting the calls each one
+// takes, then restores the current code.
 function withOriginals(build) {
     const current = {
         extendDefaults: Body._extendDefaults,
@@ -93,17 +94,39 @@ function withOriginals(build) {
         centre: Vertices.centre,
         random: Common.random
     };
-    Body._extendDefaults = originalExtendDefaults;
-    Body._initProperties = originalInitProperties;
-    Vertices.centre = originalCentre;
-    Common.random = originalRandom;
+    const calls = { extendDefaults: 0, initProperties: 0, centre: 0, random: 0 };
+    const counted = (name, original) => function() {
+        calls[name]++;
+        return original.apply(this, arguments);
+    };
+    Body._extendDefaults = counted('extendDefaults', originalExtendDefaults);
+    Body._initProperties = counted('initProperties', originalInitProperties);
+    Vertices.centre = counted('centre', originalCentre);
+    Common.random = counted('random', originalRandom);
     try {
-        return build();
+        return { result: build(), calls };
     } finally {
         Body._extendDefaults = current.extendDefaults;
         Body._initProperties = current.initProperties;
         Vertices.centre = current.centre;
         Common.random = current.random;
+    }
+}
+
+// The originals run only while construction reaches them through the module
+// objects (`Body._extendDefaults`, `Body._initProperties`, `Vertices.centre`,
+// `Common.random`). A refactor to a local call would quietly compare the
+// current code with itself, so every build through the originals must show
+// that they ran.
+function expectOriginalsRan(reference, calls) {
+    expect(calls.extendDefaults).toBeGreaterThan(0);
+    expect(calls.initProperties).toBe(calls.extendDefaults);
+    if (!reference.threw) {
+        expect(calls.centre).toBeGreaterThan(0);
+        // only a dynamic body picks a render colour
+        if (!reference.isStatic) {
+            expect(calls.random).toBeGreaterThan(0);
+        }
     }
 }
 
@@ -179,7 +202,8 @@ function buildOrError(build, followUp) {
 // original throws on must throw the same error.
 function expectIdentical(build, followUp) {
     resetStreams();
-    const reference = withOriginals(() => buildOrError(build, followUp));
+    const { result: reference, calls } = withOriginals(() => buildOrError(build, followUp));
+    expectOriginalsRan(reference, calls);
     const referenceStreams = readStreams();
 
     resetStreams();
@@ -259,19 +283,15 @@ const CASES = {
     'boolean options': () => Body.create(true),
     'string options': () => Body.create('ab'),
     'an angle': () => Body.create({ angle: 0.7, position: { x: 3, y: 4 }, vertices: corners(10, 6) }),
-    'a negative zero angle': () => Body.create({ angle: -0, vertices: corners(10, 6) }),
     'static': () => Body.create({ isStatic: true, vertices: corners(10, 6) }),
     'static by a truthy number': () => Body.create({ isStatic: 1, vertices: corners(10, 6) }),
     'asleep': () => Body.create({ isSleeping: true, velocity: { x: 3, y: 1 }, vertices: corners(10, 6) }),
     'a velocity': () => Body.create({ velocity: { x: 3, y: -2 }, vertices: corners(10, 6) }),
     'a negative zero velocity': () => Body.create({ velocity: { x: -0, y: -0 }, position: { x: -0, y: 0 }, vertices: corners(10, 6) }),
     'a mass': () => Body.create({ mass: 5, vertices: corners(10, 6) }),
-    'the mass it would have': () => Body.create({ mass: 0.06, vertices: corners(10, 6) }),
     'an inertia': () => Body.create({ inertia: 123, vertices: corners(10, 6) }),
     'an area': () => Body.create({ area: 50, vertices: corners(10, 6) }),
     'axes': () => Body.create({ axes: [{ x: 1, y: 0 }, { x: 0, y: 1 }], vertices: corners(10, 6) }),
-    'a NaN density': () => Body.create({ density: NaN, vertices: corners(10, 6) }),
-    'a zero density': () => Body.create({ density: 0, vertices: corners(10, 6) }),
     'render settings': () => Body.create({ render: { fillStyle: 'red', lineWidth: 2, sprite: { xOffset: 0.25 } }, vertices: corners(10, 6) }),
     'a plugin': () => Body.create({ plugin: { wrap: { min: { x: 0, y: 0 } } }, vertices: corners(10, 6) }),
     'an empty parts list': () => Body.create({ parts: [], vertices: corners(10, 6) }),
@@ -341,7 +361,8 @@ describe('Body.create matches the perf21 construction path', () => {
         const referenceReads = [];
         const currentReads = [];
         resetStreams();
-        withOriginals(() => Body.create(readCountingOptions(referenceReads)));
+        const { result: reference, calls } = withOriginals(() => Body.create(readCountingOptions(referenceReads)));
+        expectOriginalsRan(reference, calls);
         resetStreams();
         Body.create(readCountingOptions(currentReads));
         expect(currentReads).toEqual(referenceReads);

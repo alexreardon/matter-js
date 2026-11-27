@@ -368,15 +368,7 @@ var Axes = require('../geometry/Axes');
             parts = body.parts || [body],
             isStatic = body.isStatic,
             isSleeping = body.isSleeping,
-            parent = body.parent || body,
-            // a body built from plain options, as the game builds every body:
-            // one part (the list the defaults gave it, which no option
-            // replaced), neither frozen nor asleep, and no `_original` for
-            // `Body.setStatic` to restore. Two steps below are skipped for it
-            // where they would change nothing, each saying why, and
-            // test/BodyCreate.spec.js holds every field to the `Body.set`
-            // sequence this replaced
-            isPlain = parts === defaultParts && !isStatic && !isSleeping && !body._original;
+            parent = body.parent || body;
 
         body.bounds = bounds;
         _refreshRestStatic(body);
@@ -407,15 +399,9 @@ var Axes = require('../geometry/Axes');
         body.parent = parent;
         _refreshRestStatic(body);
 
-        // a plain body at angle 0 still holds the vertices, velocity and
-        // bounds `_setVertices` left it (freezing or sleeping would have
-        // zeroed the velocity the bounds are padded by): both rotations would
-        // return at once, and the bounds would be recomputed to what they hold
-        if (!isPlain || body.angle !== 0) {
-            Vertices.rotate(body.vertices, body.angle, body.position);
-            Axes.rotate(body.axes, body.angle);
-            Bounds.update(body.bounds, body.vertices, body.velocity);
-        }
+        Vertices.rotate(body.vertices, body.angle, body.position);
+        Axes.rotate(body.axes, body.angle);
+        Bounds.update(body.bounds, body.vertices, body.velocity);
 
         // allow options to override the automatically calculated properties
         var axes = options.axes || body.axes,
@@ -427,17 +413,10 @@ var Axes = require('../geometry/Axes');
         body.axes = axes;
         body._spValid = false;
         Body._updateBoxTag(body);
-
-        // a plain body given no new value holds the area, mass, inertia and
-        // density `_setVertices` gave it, which `setMass` then `setInertia`
-        // would write back unchanged (`setInertia` replaces the inertia
-        // `setMass` rescales)
-        if (!isPlain || area !== body.area || mass !== body.mass || inertia !== body.inertia) {
-            body.area = area;
-            _refreshRestStatic(body);
-            Body.setMass(body, mass);
-            Body.setInertia(body, inertia);
-        }
+        body.area = area;
+        _refreshRestStatic(body);
+        Body.setMass(body, mass);
+        Body.setInertia(body, inertia);
 
         // render properties
         var defaultFillStyle = (body.isStatic ? '#14151f' : Common.choose(_defaultFillStyles)),
