@@ -459,7 +459,19 @@ module.exports = Common;
 
     var _seededRandom = function() {
         // https://en.wikipedia.org/wiki/Linear_congruential_generator
-        Common._seed = (Common._seed * 9301 + 49297) % 233280;
+        var seed = Common._seed;
+
+        // a whole seed in [0, 233280), which is every seed the generator
+        // makes from a whole non-negative start, keeps the step a whole
+        // number below 2^32, so its remainder is taken in unsigned 32-bit
+        // integers instead of floating point. test/BodyCreate.spec.js checks
+        // that every such seed steps to the same value either way
+        if (seed >>> 0 === seed && seed < 233280) {
+            Common._seed = ((seed * 9301 + 49297) >>> 0) % 233280;
+        } else {
+            Common._seed = (seed * 9301 + 49297) % 233280;
+        }
+
         return Common._seed / 233280;
     };
 

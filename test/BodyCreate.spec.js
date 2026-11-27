@@ -7,6 +7,7 @@
 const Bodies = require('../src/factory/Bodies');
 const Vertices = require('../src/geometry/Vertices');
 const Vector = require('../src/geometry/Vector');
+const Common = require('../src/core/Common');
 
 // the perf21 originals, verbatim apart from the names
 function originalCentre(vertices) {
@@ -24,6 +25,17 @@ function originalCentre(vertices) {
     }
 
     return Vector.div(centre, 6 * area);
+}
+
+function originalSeededRandom() {
+    Common._seed = (Common._seed * 9301 + 49297) % 233280;
+    return Common._seed / 233280;
+}
+
+function originalRandom(min, max) {
+    min = (typeof min !== "undefined") ? min : 0;
+    max = (typeof max !== "undefined") ? max : 1;
+    return min + originalSeededRandom() * (max - min);
 }
 
 function corners(width, height) {
@@ -62,5 +74,34 @@ describe('Vertices.centre matches the original Vector form', () => {
             expect(Object.is(current.y, reference.y)).toBe(true);
             expect(Object.keys(current)).toEqual(['x', 'y']);
         }
+    });
+});
+
+describe('the seeded random generator matches the floating-point remainder', () => {
+    function stepBoth(seed) {
+        Common._seed = seed;
+        const expected = originalRandom();
+        const expectedSeed = Common._seed;
+        Common._seed = seed;
+        const actual = Common.random();
+        return Object.is(actual, expected) && Object.is(Common._seed, expectedSeed);
+    }
+
+    it('for every seed the generator can reach, and the ones it cannot', () => {
+        const savedSeed = Common._seed;
+        let mismatches = 0;
+        for (let seed = 0; seed < 233280; seed++) {
+            if (!stepBoth(seed)) {
+                mismatches++;
+            }
+        }
+        const outside = [-0, -1, -233279, 0.5, 233279.5, 233280, 461770, 4294967295, 4294967296, 1e15, 1e300, NaN, Infinity, -Infinity];
+        for (const seed of outside) {
+            if (!stepBoth(seed)) {
+                mismatches++;
+            }
+        }
+        Common._seed = savedSeed;
+        expect(mismatches).toBe(0);
     });
 });
