@@ -2,7 +2,8 @@
 "use strict";
 
 // Controls for the box tag (`Body._updateBoxTag`), which `Collision.collides`
-// reads to choose the closed-form support search (`Collision._findSupportsBox`).
+// reads to choose its box path (the fused SAT and the closed-form support
+// search).
 //
 // The tag must be decided by ACTUAL geometry, never by the factory that built a
 // body, so it has to say NO to every shape that is not a rectangle centred on
