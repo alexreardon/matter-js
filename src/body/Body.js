@@ -799,10 +799,9 @@ var Axes = require('../geometry/Axes');
     };
 
     /**
-     * Takes the box tag that `Collision.collides` reads to choose the fused
-     * box-box separating-axis test (`Collision._overlapBoxes`) and the
-     * closed-form support search (`Collision._findSupportsBox`): `_boxCorners`,
-     * `_boxHalf0` and `_boxHalf1` (see `Body.create`).
+     * Takes the box tag that `Collision.collides` reads to choose its fused
+     * box-box separating-axis test and closed-form support search:
+     * `_boxCorners`, `_boxHalf0` and `_boxHalf1` (see `Body.create`).
      *
      * The tag is decided by ACTUAL geometry, never by the factory that built
      * the body: four vertices, two unit and mutually orthogonal axes, one part,

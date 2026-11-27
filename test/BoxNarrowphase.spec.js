@@ -1,11 +1,20 @@
 /* eslint-env es6, jest */
 "use strict";
 
-// Differential tests for the two box-only halves of the narrowphase against
-// the general code they stand in for: the closed-form support search
-// (`Collision._findSupportsBox`) against the hill-climb
-// (`Collision._findSupports`), and the fused separating-axis test
-// (`Collision._overlapBoxes`) against two `Collision._overlapAxes` calls.
+// Differential tests for the box path of `Collision.collides` against the
+// general path the same function takes for any other pair. The box path is
+// two closed forms written out inside `collides`: the fused separating-axis
+// test (standing in for two `Collision._overlapAxes` calls) and the support
+// search (standing in for `Collision._findSupports`, the hill-climb). Neither
+// is a function of its own, because the calls cost more than the work, so
+// they are reached through `collides`:
+//
+// - the general answer for the same pair comes from `collides` itself, with
+//   both bodies' box tags cleared for the call (`withoutBoxTags`);
+// - each support search is observed through the containment test it feeds:
+//   every search's two vertices are the arguments of the next
+//   `Collision._containsPair` call, or of the `Vertices.contains` calls on the
+//   second side (`recordSearches`).
 //
 // The fused SAT is a RE-BASELINE, not a bit-identical rewrite: it computes the
 // overlap from `position` and the half extents rather than from the vertices,
@@ -18,28 +27,34 @@
 // land on either, so a pass here says nothing about them; what bounds them is
 // that both answers are within float noise of each other.
 //
-// The box search must return the SAME two vertex objects in the SAME order on
-// every call, because `Pair.update` matches contacts by vertex identity and the
-// solver walks them in order: a swapped pair, or a different but equally deep
-// corner, is a different simulation. The 46-example suite can only see that
-// where a scene happens to hit it, so this compares the two on EVERY call:
+// The box search must pick the SAME two vertex objects in the SAME order as
+// the hill-climb on every search, because `Pair.update` matches contacts by
+// vertex identity and the solver walks them in order: a swapped pair, or a
+// different but equally deep corner, is a different simulation. The
+// 46-example suite can only see that where a scene happens to hit it, so this
+// compares the two on EVERY search:
 //
 // 1. a directed sweep of search directions over boxes of several shapes,
 //    rotations and scales, aimed at the ties (a normal along a box's own face,
 //    at 45 degrees to a square's faces, and a hair either side of both), which
-//    is where a closed form and a float comparison can disagree;
-// 2. a shadow differential inside two small storm-shaped churn scenes, one on
-//    the game's axis-aligned statics and one on rotated statics, where the
-//    world steps on the FUSED overlap and the GENERAL support result, and the
-//    general overlap and the box support result are checked beside them. The
-//    general support result is taken from the arguments `collides` must pass
-//    (the lower id first with direction 1, then the reverse with -1), never
-//    from the call's own, so a call site passing the wrong bodies or direction
-//    fails too;
-// 3. mutants that must be caught, so the differential can say no;
-// 4. near-boxes (a corner moved 0.01 px, a slight shear) the tag must refuse.
+//    is where a closed form and a float comparison can disagree. A long thin
+//    probe box is laid against the box under test with its face normal along
+//    the direction, so `collides` searches the box along that normal, and the
+//    hill-climb is run on the normal `collides` settled on;
+// 2. a directed sweep of the fused SAT over box pairs at random poses;
+// 3. a shadow differential inside two small storm-shaped churn scenes, one on
+//    the game's axis-aligned statics and one on rotated statics: every box
+//    pair's `collides` is run again on the general path, on the same state,
+//    and the two are compared on verdict, normal, depth, supports and every
+//    search;
+// 4. mutants that must be caught, so the differential can say no;
+// 5. near-boxes (a corner moved 0.01 px, a slight shear) the tag must refuse.
 const Matter = require('../src/module/main.js');
-const { Engine, Composite, Bodies, Body, Collision, Detector } = Matter;
+const { Engine, Composite, Bodies, Body, Collision, Detector, Vertices } = Matter;
+
+// the margin under which the box search treats two corners as level (the
+// `_boxSupportTolerance` private to Collision.js)
+const BOX_SUPPORT_TOLERANCE = 1e-6;
 
 function makeRandom(seed) {
     let state = seed;
@@ -49,70 +64,145 @@ function makeRandom(seed) {
     };
 }
 
-// counts which exit of the box search ran. `_findSupportsBox` reaches its two
-// helpers and its fallback through `Collision`, so wrapping them there sees
-// every call; the fast path is whatever reached none of them
-function createPathCounter() {
-    const counts = { fast: 0, beside: 0, level: 0, fallback: 0 };
-    let exit = null;
-    const originals = {
-        beside: Collision._supportsBesideDeepest,
-        level: Collision._supportsFromLevelPair,
-        general: Collision._findSupports
-    };
+// runs fn with both bodies' box tags cleared, so `collides` takes the general
+// path for them, and puts the tags back
+function withoutBoxTags(bodyA, bodyB, fn) {
+    const cornersA = bodyA._boxCorners;
+    const cornersB = bodyB._boxCorners;
+    bodyA._boxCorners = -1;
+    bodyB._boxCorners = -1;
 
-    Collision._supportsBesideDeepest = function() {
-        exit = 'beside';
-        return originals.beside.apply(this, arguments);
-    };
-    Collision._supportsFromLevelPair = function() {
-        exit = 'level';
-        return originals.level.apply(this, arguments);
-    };
-    Collision._findSupports = function() {
-        if (exit === 'pending') {
-            exit = 'fallback';
-        }
-        return originals.general.apply(this, arguments);
-    };
-
-    return {
-        counts,
-        // runs the box search, recording the exit it took
-        run(fn) {
-            exit = 'pending';
-            const result = fn();
-            counts[exit === 'pending' ? 'fast' : exit]++;
-            exit = null;
-            return result;
-        },
-        restore() {
-            Collision._supportsBesideDeepest = originals.beside;
-            Collision._supportsFromLevelPair = originals.level;
-            Collision._findSupports = originals.general;
-        }
-    };
+    try {
+        return fn();
+    } finally {
+        bodyA._boxCorners = cornersA;
+        bodyB._boxCorners = cornersB;
+    }
 }
 
-// the general search's answer, copied out of the shared result array both
-// searches write into
-function generalSupports(bodyA, bodyB, normal, direction, general) {
-    const result = general(bodyA, bodyB, normal, direction);
+// runs fn, logging the point arguments of every containment test `collides`
+// makes: one entry per search on a `_containsPair` call, and one per point on
+// a `Vertices.contains` call. With `exits`, also counts the box search exits
+// that are still calls (`_supportsBesideDeepest`, and `_findSupports`, which
+// the box path reaches only as its fallback)
+function recordSearches(fn, exits) {
+    const log = [];
+    const containsPair = Collision._containsPair;
+    const contains = Vertices.contains;
+    const beside = Collision._supportsBesideDeepest;
+    const general = Collision._findSupports;
+
+    Collision._containsPair = function(vertices, pointA, pointB) {
+        log.push(['pair', vertices, pointA, pointB]);
+        return containsPair(vertices, pointA, pointB);
+    };
+    Vertices.contains = function(vertices, point) {
+        log.push(['one', vertices, point]);
+        return contains(vertices, point);
+    };
+
+    if (exits) {
+        Collision._supportsBesideDeepest = function() {
+            exits.beside++;
+            return beside.apply(this, arguments);
+        };
+        Collision._findSupports = function() {
+            exits.general++;
+            return general.apply(this, arguments);
+        };
+    }
+
+    try {
+        return { result: fn(), log };
+    } finally {
+        Collision._containsPair = containsPair;
+        Vertices.contains = contains;
+        Collision._supportsBesideDeepest = beside;
+        Collision._findSupports = general;
+    }
+}
+
+function sameLog(logA, logB) {
+    if (logA.length !== logB.length) {
+        return false;
+    }
+
+    return logA.every((entry, index) => entry.length === logB[index].length
+        && entry.every((value, slot) => value === logB[index][slot]));
+}
+
+// which exit of the box search a search of `box` along `normalX, normalY`
+// takes, by the search's own margin rule (for coverage counts only)
+function classifySearch(box, normalX, normalY) {
+    const dot0 = normalX * box.axes[0].x + normalY * box.axes[0].y;
+    const dot1 = normalX * box.axes[1].x + normalY * box.axes[1].y;
+    const margin0 = box._boxHalf0 * Math.abs(dot0);
+    const margin1 = box._boxHalf1 * Math.abs(dot1);
+
+    if (margin0 > BOX_SUPPORT_TOLERANCE && margin1 > BOX_SUPPORT_TOLERANCE) {
+        const level = !(margin0 + BOX_SUPPORT_TOLERANCE < margin1) && !(margin1 + BOX_SUPPORT_TOLERANCE < margin0);
+        return level ? 'beside' : 'fast';
+    }
+
+    if (margin0 > BOX_SUPPORT_TOLERANCE || margin1 > BOX_SUPPORT_TOLERANCE) {
+        return 'level';
+    }
+
+    return 'fallback';
+}
+
+// the hill-climb's answer for one search, copied out of the shared array
+function generalSupports(insideBody, searchBody, normal, direction) {
+    const result = Collision._findSupports(insideBody, searchBody, normal, direction);
     return [result[0], result[1]];
+}
+
+// the searches `collides` makes on the general path for the normal it settled
+// on, as `recordSearches` logs them: side 0 searches bodyB (direction 1); side
+// 1 searches bodyA (direction -1) while fewer than two supports were found
+function expectedSearchLog(collision) {
+    const bodyA = collision.bodyA;
+    const bodyB = collision.bodyB;
+    const normal = { x: collision.normal.x, y: collision.normal.y };
+    const log = [];
+    const first = generalSupports(bodyA, bodyB, normal, 1);
+    log.push(['pair', bodyA.vertices, first[0], first[1]]);
+    const inside = Collision._containsPair(bodyA.vertices, first[0], first[1]);
+    let count = (inside & 1 ? 1 : 0) + (inside & 2 ? 1 : 0);
+
+    if (count < 2) {
+        const second = generalSupports(bodyB, bodyA, normal, -1);
+
+        if (count === 0) {
+            log.push(['pair', bodyB.vertices, second[0], second[1]]);
+        } else {
+            log.push(['one', bodyB.vertices, second[0]]);
+
+            if (Vertices.contains(bodyB.vertices, second[0])) {
+                count++;
+            }
+
+            if (count < 2) {
+                log.push(['one', bodyB.vertices, second[1]]);
+            }
+        }
+    }
+
+    return log;
 }
 
 describe('directed sweep: every search direction, aimed at the ties', () => {
     function makeBoxes() {
         return [
-            ['rectangle 30x40', Bodies.rectangle(100, 100, 30, 40)],
-            ['rectangle 30x40 at angle 0.3', Bodies.rectangle(100, 100, 30, 40, { angle: 0.3 })],
-            ['rectangle 30x40 at 45 degrees', Bodies.rectangle(100, 100, 30, 40, { angle: Math.PI / 4 })],
-            ['square polygon', Bodies.polygon(100, 100, 4, 20)],
-            ['square polygon at angle 1.7', Bodies.polygon(100, 100, 4, 20, { angle: 1.7 })],
-            ['1x1 px rectangle at angle 2.2', Bodies.rectangle(100, 100, 1, 1, { angle: 2.2 })],
-            ['sliver 200x1 at angle -0.4', Bodies.rectangle(100, 100, 200, 1, { angle: -0.4 })],
-            ['rectangle at page coordinates, angle 1.1', Bodies.rectangle(1e6, 2e5, 17, 9, { angle: 1.1 })],
-            ['a box too small to reason about (1e-6 px)', Bodies.rectangle(100, 100, 1e-6, 1e-6, { angle: 0.6 })]
+            ['rectangle 30x40', () => Bodies.rectangle(100, 100, 30, 40)],
+            ['rectangle 30x40 at angle 0.3', () => Bodies.rectangle(100, 100, 30, 40, { angle: 0.3 })],
+            ['rectangle 30x40 at 45 degrees', () => Bodies.rectangle(100, 100, 30, 40, { angle: Math.PI / 4 })],
+            ['square polygon', () => Bodies.polygon(100, 100, 4, 20)],
+            ['square polygon at angle 1.7', () => Bodies.polygon(100, 100, 4, 20, { angle: 1.7 })],
+            ['1x1 px rectangle at angle 2.2', () => Bodies.rectangle(100, 100, 1, 1, { angle: 2.2 })],
+            ['sliver 200x1 at angle -0.4', () => Bodies.rectangle(100, 100, 200, 1, { angle: -0.4 })],
+            ['rectangle at page coordinates, angle 1.1', () => Bodies.rectangle(1e6, 2e5, 17, 9, { angle: 1.1 })],
+            ['a box too small to reason about (1e-6 px)', () => Bodies.rectangle(100, 100, 1e-6, 1e-6, { angle: 0.6 })]
         ];
     }
 
@@ -146,108 +236,177 @@ describe('directed sweep: every search direction, aimed at the ties', () => {
         return directions;
     }
 
-    it('returns the general search\'s vertices, in its order, on every call', () => {
-        const general = Collision._findSupports;
-        const paths = createPathCounter();
-        let calls = 0;
+    // a long thin box laid against `box` from `direction`, its face normal
+    // along it and its near face a little inside the box's far extent, moved
+    // `slide` along its own length (the search measures from the probe's
+    // position, and its float rounding depends on where that is). Built before
+    // the box under test, so it is the pair's bodyA and the box is searched
+    // first, with direction 1
+    function makeProbe(direction, box, slide) {
+        const reach = box._boxHalf0 * Math.abs(direction.x * box.axes[0].x + direction.y * box.axes[0].y)
+            + box._boxHalf1 * Math.abs(direction.x * box.axes[1].x + direction.y * box.axes[1].y);
+        const thickness = 2;
+        const depth = Math.min(0.25, reach / 2);
+        const along = { x: -direction.y, y: direction.x };
+        const offset = reach + thickness / 2 - depth;
+
+        return Bodies.rectangle(
+            box.position.x + direction.x * offset + along.x * slide,
+            box.position.y + direction.y * offset + along.y * slide,
+            1200, thickness,
+            { angle: Math.atan2(along.y, along.x) }
+        );
+    }
+
+    it('picks the hill-climb\'s vertices, in its order, on every search', () => {
+        const exits = { fast: 0, beside: 0, level: 0, fallback: 0 };
+        const callExits = { beside: 0, general: 0 };
+        let searches = 0;
+        let missed = 0;
         const mismatches = [];
 
-        try {
-            for (const [label, box] of makeBoxes()) {
-                expect(box._boxCorners).toBeGreaterThanOrEqual(0);
+        for (const [label, makeBox] of makeBoxes()) {
+            for (const slide of [0, 37.3, -113.5]) {
+                const template = makeBox();
 
-                // the body whose position the search measures from, at a few
-                // offsets including right on top of the box
-                const others = [
-                    Bodies.rectangle(box.position.x, box.position.y, 10, 10),
-                    Bodies.rectangle(box.position.x + 37, box.position.y - 11, 10, 10),
-                    Bodies.rectangle(box.position.x - 3.5, box.position.y + 250, 10, 10)
-                ];
+                for (const direction of makeDirections(template)) {
+                    // a fresh pair per direction, the probe first so it has the lower id
+                    const probe = makeProbe(direction, template, slide);
+                    const box = makeBox();
+                    expect(box._boxCorners).toBeGreaterThanOrEqual(0);
+                    expect(probe._boxCorners).toBeGreaterThanOrEqual(0);
 
-                for (const other of others) {
-                    for (const normal of makeDirections(box)) {
-                        for (const direction of [1, -1]) {
-                            const expected = generalSupports(other, box, normal, direction, general);
-                            const actual = paths.run(() => Collision._findSupportsBox(other, box, normal, direction));
-                            calls++;
+                    const recorded = recordSearches(() => Collision.collides(probe, box), callExits);
+                    const collision = recorded.result;
 
-                            if (actual[0] !== expected[0] || actual[1] !== expected[1]) {
-                                mismatches.push(`${label}: normal (${normal.x}, ${normal.y}) x ${direction}`);
-                            }
-                        }
+                    if (collision === null) {
+                        missed++;
+                        continue;
+                    }
+
+                    expect(collision.bodyB).toBe(box);
+                    exits[classifySearch(box, collision.normal.x, collision.normal.y)]++;
+                    searches += recorded.log.length;
+
+                    if (!sameLog(recorded.log, expectedSearchLog(collision))) {
+                        mismatches.push(`${label}, slide ${slide}: normal (${collision.normal.x}, ${collision.normal.y})`);
                     }
                 }
             }
-        } finally {
-            paths.restore();
         }
 
         expect(mismatches.slice(0, 5)).toEqual([]);
-        expect(calls).toBeGreaterThan(40000);
+        expect(missed).toBe(0);
+        expect(searches).toBeGreaterThan(30000);
 
-        // every exit of the box search was taken
-        expect(paths.counts.fast).toBeGreaterThan(0);
-        expect(paths.counts.level).toBeGreaterThan(0);
-        expect(paths.counts.beside).toBeGreaterThan(0);
-        expect(paths.counts.fallback).toBeGreaterThan(0);
+        // every exit of the box search was taken: the two written out, read off
+        // the margins, and the two that are calls, counted on the call
+        expect(exits.fast).toBeGreaterThan(0);
+        expect(exits.level).toBeGreaterThan(0);
+        expect(exits.beside).toBeGreaterThan(0);
+        expect(exits.fallback).toBeGreaterThan(0);
+        expect(callExits.beside).toBeGreaterThan(0);
+        expect(callExits.general).toBeGreaterThan(0);
     });
 });
 
-describe('directed sweep: the fused SAT over box pairs at every relative pose', () => {
-    it('chooses the general axis and verdict, to within 1e-9 of its overlap', () => {
-        const random = makeRandom(4242);
-        const sat = { calls: 0, axisMismatch: 0, verdictMismatch: 0, maxDelta: 0 };
-        let overlapping = 0;
-        let separated = 0;
+// one box pair through `collides` on both paths, in the counts `sat` keeps:
+// the separating verdict, the normal (the axis chosen), and how far the depth
+// moved. With `crossTie`, the general overlaps of the two sides are level, so
+// `collides` picking the other side's axis is the documented tie (the two
+// overlaps differ in their last bits between the paths): it is counted apart
+// when the two normals are parallel to within float noise
+function compareCollides(sat, general, fused, crossTie) {
+    sat.calls++;
 
-        for (let i = 0; i < 4000; i++) {
-            // page-scale coordinates, sizes from a 1px sliver to a panel
-            const originX = random() * 2e5;
-            const originY = random() * 2e5;
-            const bodyA = Bodies.rectangle(originX, originY, 1 + random() * 120, 1 + random() * 60, { angle: (random() - 0.5) * 7 });
-            const reach = 10 + random() * 150;
-            const bodyB = Bodies.rectangle(
-                originX + (random() - 0.5) * reach, originY + (random() - 0.5) * reach,
-                1 + random() * 80, 1 + random() * 40,
-                // a quarter of the pairs axis-aligned, where exact ties live
-                { angle: i % 4 === 0 ? 0 : (random() - 0.5) * 7 }
-            );
-            if (i % 4 === 0) {
-                Body.setAngle(bodyA, 0);
-            }
+    if ((general === null) !== (fused === null)) {
+        sat.verdictMismatch++;
+        return;
+    }
 
-            const generalAB = { overlap: 0, axis: null };
-            const generalBA = { overlap: 0, axis: null };
-            const fusedAB = { overlap: 0, axis: null };
-            const fusedBA = { overlap: 0, axis: null };
-            Collision._overlapAxes(generalAB, bodyA, bodyB.vertices, bodyA.axes);
+    if (general === null) {
+        return;
+    }
 
-            if (generalAB.overlap > 0) {
-                Collision._overlapAxes(generalBA, bodyB, bodyA.vertices, bodyB.axes);
-            }
+    if (general.normalX !== fused.normal.x || general.normalY !== fused.normal.y) {
+        const parallel = Math.abs(general.normalX - fused.normal.x) < 1e-9 && Math.abs(general.normalY - fused.normal.y) < 1e-9;
 
-            Collision._overlapBoxes(fusedAB, fusedBA, bodyA, bodyB);
-            sat.calls++;
-            compareOverlap(sat, generalAB, fusedAB);
+        if (crossTie && parallel) {
+            sat.crossTieSwaps++;
+        } else {
+            sat.axisMismatch++;
+        }
+    }
 
-            if (generalAB.overlap > 0 && fusedAB.overlap > 0) {
-                compareOverlap(sat, generalBA, fusedBA);
-            }
+    const delta = Math.abs(general.depth - fused.depth);
 
-            if (generalAB.overlap > 0 && generalBA.overlap > 0) {
-                overlapping++;
-            } else {
-                separated++;
-            }
+    if (delta > sat.maxDelta) {
+        sat.maxDelta = delta;
+    }
+}
+
+// the parts of a general-path collision record the comparisons read, copied
+// before anything can reuse it
+function readGeneral(collision) {
+    if (collision === null) {
+        return null;
+    }
+
+    return {
+        normalX: collision.normal.x,
+        normalY: collision.normal.y,
+        depth: collision.depth,
+        supportCount: collision.supportCount,
+        supports: [collision.supports[0], collision.supports[1]]
+    };
+}
+
+function runSatSweep({ mutant }) {
+    const random = makeRandom(4242);
+    const sat = { calls: 0, axisMismatch: 0, verdictMismatch: 0, maxDelta: 0, crossTieSwaps: 0 };
+    let overlapping = 0;
+    let separated = 0;
+
+    for (let i = 0; i < 4000; i++) {
+        // page-scale coordinates, sizes from a 1px sliver to a panel
+        const originX = random() * 2e5;
+        const originY = random() * 2e5;
+        const bodyA = Bodies.rectangle(originX, originY, 1 + random() * 120, 1 + random() * 60, { angle: (random() - 0.5) * 7 });
+        const reach = 10 + random() * 150;
+        const bodyB = Bodies.rectangle(
+            originX + (random() - 0.5) * reach, originY + (random() - 0.5) * reach,
+            1 + random() * 80, 1 + random() * 40,
+            // a quarter of the pairs axis-aligned, where exact ties live
+            { angle: i % 4 === 0 ? 0 : (random() - 0.5) * 7 }
+        );
+        if (i % 4 === 0) {
+            Body.setAngle(bodyA, 0);
         }
 
-        expect(overlapping).toBeGreaterThan(500);
-        expect(separated).toBeGreaterThan(500);
-        expect(sat.axisMismatch).toBe(0);
-        expect(sat.verdictMismatch).toBe(0);
-        expect(sat.maxDelta).toBeLessThan(1e-9);
-    });
-});
+        // the two general overlaps, to tell a tie between the sides apart
+        const generalAB = { overlap: 0, axis: null };
+        const generalBA = { overlap: 0, axis: null };
+        Collision._overlapAxes(generalAB, bodyA, bodyB.vertices, bodyA.axes);
+
+        if (generalAB.overlap > 0) {
+            Collision._overlapAxes(generalBA, bodyB, bodyA.vertices, bodyB.axes);
+        }
+
+        const crossTie = generalAB.overlap > 0 && generalBA.overlap > 0
+            && Math.abs(generalAB.overlap - generalBA.overlap) <= 1e-9;
+        const general = readGeneral(withoutBoxTags(bodyA, bodyB, () => Collision.collides(bodyA, bodyB)));
+        const fused = withMutant(mutant, bodyA, bodyB, () => Collision.collides(bodyA, bodyB));
+        compareCollides(sat, general, fused, crossTie);
+
+        if (general === null) {
+            separated++;
+        } else {
+            overlapping++;
+        }
+    }
+
+    return { sat, overlapping, separated };
+}
 
 // A small storm-shaped churn scene in the game's configuration: a grid of
 // static tiles released a few per step with a push, debris evicted after a
@@ -333,15 +492,14 @@ function buildScene({ rotatedStatics }) {
 
 const MUTANTS = {
     none: null,
-    // reads each box's half extents crossed over, so the partner corner is
-    // picked across the wrong axis wherever the two margins differ
+    // reads each box's half extents crossed over: the SAT projects each box
+    // as if turned a quarter, and the search picks the partner corner across
+    // the wrong axis wherever the two margins differ
     swapHalves: 'swapHalves',
-    // settles two level corners by vertex index alone, as a closed form that
-    // ignored the general search's own float comparison would
-    tieByIndex: 'tieByIndex',
-    // the same crossing, in the fused SAT: each box projects as if turned a
-    // quarter, so an overlap along its long side reads as along its short one
-    swapHalvesSat: 'swapHalvesSat'
+    // reads each side's corner one vertex along, as a corner map built in the
+    // wrong winding would: the search names the wrong vertices while the SAT,
+    // which never reads the map, is untouched
+    rotateCorners: 'rotateCorners'
 };
 
 function swapHalvesOf(body) {
@@ -350,140 +508,84 @@ function swapHalvesOf(body) {
     body._boxHalf1 = half0;
 }
 
-// one general { overlap, axis } against its fused twin: the chosen axis
-// object, the separating verdict, and how far the overlap moved
-function compareOverlap(sat, general, fused) {
-    if (general.axis !== fused.axis) {
-        sat.axisMismatch++;
+function rotatedCorners(corners) {
+    let rotated = 0;
+
+    for (let side = 0; side < 4; side++) {
+        const vertex = (corners >> (side << 1)) & 3;
+        rotated |= ((vertex + 1) & 3) << (side << 1);
     }
 
-    if ((general.overlap > 0) !== (fused.overlap > 0)) {
-        sat.verdictMismatch++;
+    return rotated;
+}
+
+// runs fn with the mutant applied to both bodies, then undoes it
+function withMutant(mutant, bodyA, bodyB, fn) {
+    const cornersA = bodyA._boxCorners;
+    const cornersB = bodyB._boxCorners;
+
+    if (mutant === MUTANTS.swapHalves) {
+        swapHalvesOf(bodyA);
+        swapHalvesOf(bodyB);
     }
 
-    const delta = Math.abs(general.overlap - fused.overlap);
+    if (mutant === MUTANTS.rotateCorners) {
+        bodyA._boxCorners = rotatedCorners(cornersA);
+        bodyB._boxCorners = rotatedCorners(cornersB);
+    }
 
-    if (delta > sat.maxDelta) {
-        sat.maxDelta = delta;
+    try {
+        return fn();
+    } finally {
+        bodyA._boxCorners = cornersA;
+        bodyB._boxCorners = cornersB;
+
+        if (mutant === MUTANTS.swapHalves) {
+            swapHalvesOf(bodyA);
+            swapHalvesOf(bodyB);
+        }
     }
 }
 
 function runShadowDifferential({ rotatedStatics, mutant, steps }) {
-    const realBoxSearch = Collision._findSupportsBox;
-    const realLevelPair = Collision._supportsFromLevelPair;
     const realCollides = Collision.collides;
-    const general = Collision._findSupports;
-    const counters = { boxCalls: 0, generalCalls: 0, first: 0, second: 0 };
+    const counters = { boxPairs: 0, generalPairs: 0, searches: 0, searchMismatch: 0, supportMismatch: 0 };
     const sat = { calls: 0, axisMismatch: 0, verdictMismatch: 0, maxDelta: 0 };
-    const realOverlapBoxes = Collision._overlapBoxes;
+    const exits = { fast: 0, beside: 0, level: 0, fallback: 0 };
 
-    // the world steps on the FUSED result, as shipped; the general reduction
-    // runs beside it on the same state
-    Collision._overlapBoxes = function(resultAB, resultBA, bodyA, bodyB) {
-        const generalAB = { overlap: 0, axis: null };
-        const generalBA = { overlap: 0, axis: null };
-        Collision._overlapAxes(generalAB, bodyA, bodyB.vertices, bodyA.axes);
-
-        if (generalAB.overlap > 0) {
-            Collision._overlapAxes(generalBA, bodyB, bodyA.vertices, bodyB.axes);
+    // the world steps on the box path's result, as shipped; the general path
+    // runs first, on the same state, into a record of its own (no `pairs`, so
+    // the record table is untouched)
+    Collision.collides = function(bodyA, bodyB, pairs) {
+        if (!(bodyA._boxCorners >= 0 && bodyB._boxCorners >= 0)) {
+            counters.generalPairs++;
+            return realCollides(bodyA, bodyB, pairs);
         }
 
-        const swapHalves = mutant === MUTANTS.swapHalvesSat;
+        counters.boxPairs++;
+        const generalRun = recordSearches(() => withoutBoxTags(bodyA, bodyB, () => realCollides(bodyA, bodyB)));
+        const general = readGeneral(generalRun.result);
+        const fusedRun = recordSearches(() => withMutant(mutant, bodyA, bodyB, () => realCollides(bodyA, bodyB, pairs)));
+        const fused = fusedRun.result;
 
-        if (swapHalves) {
-            swapHalvesOf(bodyA);
-            swapHalvesOf(bodyB);
+        compareCollides(sat, general, fused);
+
+        if (general !== null && fused !== null && general.normalX === fused.normal.x && general.normalY === fused.normal.y) {
+            counters.searches += fusedRun.log.length;
+            exits[classifySearch(fused.bodyB, fused.normal.x, fused.normal.y)]++;
+
+            if (!sameLog(fusedRun.log, generalRun.log)) {
+                counters.searchMismatch++;
+            }
+
+            if (general.supportCount !== fused.supportCount
+                || general.supports[0] !== fused.supports[0]
+                || (general.supportCount === 2 && general.supports[1] !== fused.supports[1])) {
+                counters.supportMismatch++;
+            }
         }
 
-        realOverlapBoxes(resultAB, resultBA, bodyA, bodyB);
-
-        if (swapHalves) {
-            swapHalvesOf(bodyA);
-            swapHalvesOf(bodyB);
-        }
-
-        sat.calls++;
-        compareOverlap(sat, generalAB, resultAB);
-
-        if (generalAB.overlap > 0 && resultAB.overlap > 0) {
-            compareOverlap(sat, generalBA, resultBA);
-        }
-    };
-    let insideBoxSearch = false;
-    // which support search of the current `collides` call this is (0 or 1)
-    let supportCall = 0;
-
-    Collision.collides = function() {
-        supportCall = 0;
-        return realCollides.apply(this, arguments);
-    };
-
-    if (mutant === MUTANTS.tieByIndex) {
-        Collision._supportsFromLevelPair = function(bodyA, vertices, indexA, indexB) {
-            const supports = realLevelPair(bodyA, vertices, indexA, indexB);
-            supports[0] = vertices[indexA < indexB ? indexA : indexB];
-            supports[1] = vertices[indexA < indexB ? indexB : indexA];
-            return supports;
-        };
-    }
-
-    const paths = createPathCounter();
-    const countedGeneral = Collision._findSupports;
-
-    // non-box pairs reach the general search straight from `collides`
-    Collision._findSupports = function() {
-        if (!insideBoxSearch) {
-            counters.generalCalls++;
-        }
-        return countedGeneral.apply(this, arguments);
-    };
-
-    Collision._findSupportsBox = function(bodyA, bodyB, normal, direction) {
-        counters.boxCalls++;
-
-        const swap = mutant === MUTANTS.swapHalves;
-        const half0 = bodyB._boxHalf0;
-
-        if (swap) {
-            bodyB._boxHalf0 = bodyB._boxHalf1;
-            bodyB._boxHalf1 = half0;
-        }
-
-        insideBoxSearch = true;
-        const box = paths.run(() => realBoxSearch(bodyA, bodyB, normal, direction));
-        const box0 = box[0];
-        const box1 = box[1];
-        insideBoxSearch = false;
-
-        if (swap) {
-            bodyB._boxHalf1 = bodyB._boxHalf0;
-            bodyB._boxHalf0 = half0;
-        }
-
-        // the general answer is computed from the arguments `collides` MUST
-        // pass, derived from the pair alone rather than read off this call:
-        // the lower id first with direction 1 on the first search, the other
-        // way round with -1 on the second. A call site that passed the wrong
-        // bodies or direction would otherwise agree with itself. The world
-        // steps on this answer, so a mutant cannot steer the scene away from
-        // the states the unmutated run compares on
-        const lower = bodyA.id < bodyB.id ? bodyA : bodyB;
-        const higher = lower === bodyA ? bodyB : bodyA;
-        const second = supportCall === 1;
-        supportCall++;
-        const result = second
-            ? general(higher, lower, normal, -1)
-            : general(lower, higher, normal, 1);
-
-        if (result[0] !== box0) {
-            counters.first++;
-        }
-
-        if (result[1] !== box1) {
-            counters.second++;
-        }
-
-        return result;
+        return fused;
     };
 
     try {
@@ -496,16 +598,23 @@ function runShadowDifferential({ rotatedStatics, mutant, steps }) {
         const bodies = Composite.allBodies(scene.engine.world);
         const untaggedBoxes = bodies.filter((body) => body._boxCorners < 0 && scene.nonBoxes.indexOf(body) === -1).length;
 
-        return { counters, sat, paths: paths.counts, untaggedBoxes, bodies: bodies.length };
+        return { counters, sat, exits, untaggedBoxes, bodies: bodies.length };
     } finally {
-        paths.restore();
-        Collision._overlapBoxes = realOverlapBoxes;
-        Collision._findSupportsBox = realBoxSearch;
-        Collision._supportsFromLevelPair = realLevelPair;
         Collision.collides = realCollides;
-        Collision._findSupports = general;
     }
 }
+
+describe('directed sweep: the fused SAT over box pairs at every relative pose', () => {
+    it('chooses the general axis and verdict, to within 1e-9 of its depth', () => {
+        const result = runSatSweep({ mutant: MUTANTS.none });
+
+        expect(result.overlapping).toBeGreaterThan(500);
+        expect(result.separated).toBeGreaterThan(500);
+        expect(result.sat.axisMismatch).toBe(0);
+        expect(result.sat.verdictMismatch).toBe(0);
+        expect(result.sat.maxDelta).toBeLessThan(1e-9);
+    });
+});
 
 describe.each([
     ['axis-aligned statics', false],
@@ -522,19 +631,20 @@ describe.each([
         expect(result.untaggedBoxes).toBe(0);
     });
 
-    it('ran both searches, and every exit of the box search the scene reaches', () => {
-        expect(result.counters.boxCalls).toBeGreaterThan(10000);
-        expect(result.counters.generalCalls).toBeGreaterThan(0);
-        expect(result.paths.fast).toBeGreaterThan(0);
-        expect(result.paths.level).toBeGreaterThan(0);
+    it('ran both paths, and every exit of the box search the scene reaches', () => {
+        expect(result.counters.boxPairs).toBeGreaterThan(10000);
+        expect(result.counters.generalPairs).toBeGreaterThan(0);
+        expect(result.counters.searches).toBeGreaterThan(10000);
+        expect(result.exits.fast).toBeGreaterThan(0);
+        expect(result.exits.level).toBeGreaterThan(0);
     });
 
-    it('returned the general search\'s vertices, in its order, on every call', () => {
-        expect(result.counters.first).toBe(0);
-        expect(result.counters.second).toBe(0);
+    it('picked the hill-climb\'s vertices, in its order, on every search, and the same supports', () => {
+        expect(result.counters.searchMismatch).toBe(0);
+        expect(result.counters.supportMismatch).toBe(0);
     });
 
-    it('the fused SAT chose the general axis and verdict on every call, to within 1e-9 of its overlap', () => {
+    it('the fused SAT chose the general axis and verdict on every call, to within 1e-9 of its depth', () => {
         expect(result.sat.calls).toBeGreaterThan(10000);
         expect(result.sat.axisMismatch).toBe(0);
         expect(result.sat.verdictMismatch).toBe(0);
@@ -543,20 +653,23 @@ describe.each([
     });
 });
 
-describe('the differential catches a wrong box search', () => {
-    it('half extents read crossed over', () => {
+describe('the differential catches a wrong box path', () => {
+    it('half extents read crossed over, in a scene', () => {
         const result = runShadowDifferential({ rotatedStatics: true, mutant: MUTANTS.swapHalves, steps: 120 });
-        expect(result.counters.first + result.counters.second).toBeGreaterThan(0);
+        expect(result.counters.searchMismatch + result.sat.axisMismatch + result.sat.verdictMismatch).toBeGreaterThan(0);
     });
 
-    it('level corners settled by index alone', () => {
-        const result = runShadowDifferential({ rotatedStatics: false, mutant: MUTANTS.tieByIndex, steps: 120 });
-        expect(result.counters.first + result.counters.second).toBeGreaterThan(0);
-    });
-
-    it('half extents read crossed over by the fused SAT', () => {
-        const result = runShadowDifferential({ rotatedStatics: true, mutant: MUTANTS.swapHalvesSat, steps: 120 });
+    it('half extents read crossed over by the fused SAT alone', () => {
+        const result = runSatSweep({ mutant: MUTANTS.swapHalves });
         expect(result.sat.axisMismatch + result.sat.verdictMismatch).toBeGreaterThan(0);
+    });
+
+    it('corners read one vertex along by the search alone, on both statics', () => {
+        for (const rotatedStatics of [false, true]) {
+            const result = runShadowDifferential({ rotatedStatics, mutant: MUTANTS.rotateCorners, steps: 120 });
+            expect(result.sat.axisMismatch + result.sat.verdictMismatch).toBe(0);
+            expect(result.counters.searchMismatch).toBeGreaterThan(0);
+        }
     });
 });
 

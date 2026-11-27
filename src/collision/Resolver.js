@@ -1139,9 +1139,10 @@ var Body = require('../body/Body');
                         // solve resting collision constraints using Erin Catto's method (GDC08)
                         // impulse constraint tends to 0
                         var contactNormalImpulse = cNormalImpulse[c];
-                        cNormalImpulse[c] = contactNormalImpulse + normalImpulse;
-                        if (cNormalImpulse[c] > 0) cNormalImpulse[c] = 0;
-                        normalImpulse = cNormalImpulse[c] - contactNormalImpulse;
+                        var nextNormalImpulse = contactNormalImpulse + normalImpulse;
+                        if (nextNormalImpulse > 0) nextNormalImpulse = 0;
+                        cNormalImpulse[c] = nextNormalImpulse;
+                        normalImpulse = nextNormalImpulse - contactNormalImpulse;
                     }
 
                     // handle high velocity and resting collisions separately
@@ -1152,10 +1153,11 @@ var Body = require('../body/Body');
                         // solve resting collision constraints using Erin Catto's method (GDC08)
                         // tangent impulse tends to -tangentSpeed or +tangentSpeed
                         var contactTangentImpulse = cTangentImpulse[c];
-                        cTangentImpulse[c] = contactTangentImpulse + tangentImpulse;
-                        if (cTangentImpulse[c] < -maxFriction) cTangentImpulse[c] = -maxFriction;
-                        if (cTangentImpulse[c] > maxFriction) cTangentImpulse[c] = maxFriction;
-                        tangentImpulse = cTangentImpulse[c] - contactTangentImpulse;
+                        var nextTangentImpulse = contactTangentImpulse + tangentImpulse;
+                        if (nextTangentImpulse < -maxFriction) nextTangentImpulse = -maxFriction;
+                        if (nextTangentImpulse > maxFriction) nextTangentImpulse = maxFriction;
+                        cTangentImpulse[c] = nextTangentImpulse;
+                        tangentImpulse = nextTangentImpulse - contactTangentImpulse;
                     }
 
                     // total impulse from contact
