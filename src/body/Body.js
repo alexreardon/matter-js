@@ -249,11 +249,52 @@ var Axes = require('../geometry/Axes');
             _sGrid: null
         };
 
-        var body = Common.extend(defaults, options);
+        var body = Body._extendDefaults(defaults, options);
 
         Body._initProperties(body, options, defaultParts);
 
         return body;
+    };
+
+    /**
+     * `Common.extend(defaults, options)`, the deep merge `Body.create` made,
+     * for the fresh defaults literal alone. It reads `options` exactly as
+     * `Common.extend` does (each value once or twice, then once more to
+     * assign or recurse, in the same order) and nests through
+     * `Common.extend` itself, so the result is the same. What it leaves out
+     * is re-reading a field of the literal before and after storing it,
+     * which runs nothing on a literal of data fields, and the argument list
+     * handling `Common.extend` needs for its other forms.
+     * test/BodyCreate.spec.js holds it to `Common.extend`.
+     * @method _extendDefaults
+     * @private
+     * @param {} defaults
+     * @param {} [options]
+     * @return {} defaults
+     */
+    Body._extendDefaults = function(defaults, options) {
+        // `Common.extend` reads a boolean second argument as its `deep` flag
+        if (!options || typeof options === 'boolean') {
+            return defaults;
+        }
+
+        for (var prop in options) {
+            if (options[prop] && options[prop].constructor === Object) {
+                var target = defaults[prop];
+
+                if (!target || target.constructor === Object) {
+                    target = target || {};
+                    defaults[prop] = target;
+                    Common.extend(target, true, options[prop]);
+                } else {
+                    defaults[prop] = options[prop];
+                }
+            } else {
+                defaults[prop] = options[prop];
+            }
+        }
+
+        return defaults;
     };
 
     /**

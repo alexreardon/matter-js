@@ -81,19 +81,26 @@ function originalRandom(min, max) {
     return min + originalSeededRandom() * (max - min);
 }
 
+function originalExtendDefaults(defaults, options) {
+    return Common.extend(defaults, options);
+}
+
 // Runs `build` with every original swapped in, then restores the current code.
 function withOriginals(build) {
     const current = {
+        extendDefaults: Body._extendDefaults,
         initProperties: Body._initProperties,
         centre: Vertices.centre,
         random: Common.random
     };
+    Body._extendDefaults = originalExtendDefaults;
     Body._initProperties = originalInitProperties;
     Vertices.centre = originalCentre;
     Common.random = originalRandom;
     try {
         return build();
     } finally {
+        Body._extendDefaults = current.extendDefaults;
         Body._initProperties = current.initProperties;
         Vertices.centre = current.centre;
         Common.random = current.random;
@@ -340,6 +347,36 @@ describe('Body.create matches the perf21 construction path', () => {
         expect(currentReads).toEqual(referenceReads);
         expect(currentReads.length).toBeGreaterThan(4);
     });
+});
+
+describe('Body._extendDefaults matches Common.extend on a defaults literal', () => {
+    function defaults() {
+        return {
+            label: 'Body', parts: [], plugin: {}, angle: 0, position: { x: 0, y: 0 },
+            render: { visible: true, sprite: { xScale: 1 } }, bounds: null, events: null, parent: null
+        };
+    }
+
+    const optionSets = [
+        undefined, null, 0, '', false, true, 7, 'ab',
+        {},
+        { label: 'x', angle: 0.5, position: { x: 3, y: -0 } },
+        { parts: [1, 2], render: { sprite: { texture: 't', xScale: 0 } } },
+        { plugin: { a: { b: 1 } }, bounds: { min: { x: 1, y: 2 } } },
+        { events: Object.create(null), parent: [], position: null, render: 0 },
+        { render: { sprite: [1] }, extra: { deep: { deeper: true } } },
+        Object.create({ inherited: { a: 1 }, angle: 2 })
+    ];
+
+    for (const options of optionSets) {
+        it(`for ${JSON.stringify(options)}`, () => {
+            const reference = Common.extend(defaults(), options);
+            const current = Body._extendDefaults(defaults(), options);
+            const differences = [];
+            collectDifferences(reference, current, 'merged', new Map(), differences);
+            expect(differences).toEqual([]);
+        });
+    }
 });
 
 describe('Vertices.centre matches the original Vector form', () => {
