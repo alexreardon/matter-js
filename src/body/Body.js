@@ -50,11 +50,14 @@ var Axes = require('../geometry/Axes');
      * @return {body} body
      */
     Body.create = function(options) {
+        // kept so `_initProperties` can tell that no option replaced it
+        var defaultParts = [];
+
         var defaults = {
             id: Common.nextId(),
             type: 'body',
             label: 'Body',
-            parts: [],
+            parts: defaultParts,
             plugin: {},
             angle: 0,
             vertices: (options && options.vertices) || Vertices.fromPath('L 0 0 L 40 0 L 40 40 L 0 40'),
@@ -248,7 +251,7 @@ var Axes = require('../geometry/Axes');
 
         var body = Common.extend(defaults, options);
 
-        _initProperties(body, options);
+        Body._initProperties(body, options, defaultParts);
 
         return body;
     };
@@ -279,44 +282,121 @@ var Axes = require('../geometry/Axes');
         return Body._nextCategory;
     };
 
-    /**
-     * Initialises body properties.
-     * @method _initProperties
-     * @private
-     * @param {body} body
-     * @param {} [options]
-     */
     // Hoisted out of `_initProperties`: it allocated a fresh five element array per body created.
     // The `Common.choose` call site is unchanged, so the RNG stream and the chosen colours are
     // identical.
     var _defaultFillStyles = ['#f19648', '#f5d259', '#f55a3c', '#063e7b', '#ececd1'];
 
-    var _initProperties = function(body, options) {
+    // what the default branch of `Body.set` does after its plain assignment
+    var _refreshRestStatic = function(body) {
+        if (body._restStatic === true) {
+            body._restStatic = Common._isRestingStatic(body);
+        }
+    };
+
+    /**
+     * Initialises body properties. test/BodyCreate.spec.js builds bodies
+     * through the original `Body.set` form of this function and requires
+     * every field, the id and seed streams and the key order to match.
+     * @method _initProperties
+     * @private
+     * @param {body} body
+     * @param {} [options]
+     * @param {array} defaultParts the `parts` list of the defaults literal
+     */
+    Body._initProperties = function(body, options, defaultParts) {
         options = options || {};
 
-        // init required properties (order is important)
-        Body.set(body, {
-            bounds: body.bounds || Bounds.create(body.vertices),
-            positionPrev: body.positionPrev || Vector.clone(body.position),
-            anglePrev: body.anglePrev || body.angle,
-            vertices: body.vertices,
-            parts: body.parts || [body],
-            isStatic: body.isStatic,
-            isSleeping: body.isSleeping,
-            parent: body.parent || body
-        });
+        // init required properties (order is important). Each of the two
+        // blocks below was one `Body.set(body, { ... })` call. Applied
+        // directly, in the same order: every value is read before any is
+        // applied, as the literal read them, and each goes through the setter
+        // `Body.set` dispatches its key to, or is its default branch, a plain
+        // assignment then `_refreshRestStatic`. What is gone is the literal,
+        // the `for...in`, the switch and a store keyed by a dynamic name on
+        // the body.
+        //
+        // The bounds a body is created with are read only by
+        // `_promoteIfIndexed`, which returns at once for a body in no grid
+        // index, and `_setVertices` writes all four before anything else
+        // reads them; so only a body that might be indexed computes them
+        var bounds = body.bounds || Bounds.create(body._sIndexed === true ? body.vertices : null),
+            positionPrev = body.positionPrev || Vector.clone(body.position),
+            anglePrev = body.anglePrev || body.angle,
+            vertices = body.vertices,
+            parts = body.parts || [body],
+            isStatic = body.isStatic,
+            isSleeping = body.isSleeping,
+            parent = body.parent || body,
+            // a body built from plain options, as the game builds every body:
+            // one part (the list the defaults gave it, which no option
+            // replaced), neither frozen nor asleep, and no `_original` for
+            // `Body.setStatic` to restore. Two steps below are skipped for it
+            // where they would change nothing, each saying why, and
+            // test/BodyCreate.spec.js holds every field to the `Body.set`
+            // sequence this replaced
+            isPlain = parts === defaultParts && !isStatic && !isSleeping && !body._original;
 
-        Vertices.rotate(body.vertices, body.angle, body.position);
-        Axes.rotate(body.axes, body.angle);
-        Bounds.update(body.bounds, body.vertices, body.velocity);
+        body.bounds = bounds;
+        _refreshRestStatic(body);
+        body.positionPrev = positionPrev;
+        _refreshRestStatic(body);
+        body.anglePrev = anglePrev;
+        _refreshRestStatic(body);
+        // `Body.setVertices` without its box tag: a new body takes the tag
+        // once, on its finished geometry, in the `axes` step below. Only
+        // `Collision.collides` reads a tag, nothing in here runs user code,
+        // and `_updateBoxTag` resets all three fields before it decides, so
+        // an earlier tag can never reach the final one
+        _setVertices(body, vertices, false);
+
+        if (parts === defaultParts) {
+            // `Body.setParts` given the body's own empty list: its single-part
+            // branch, less copying and truncating an empty list, and less the
+            // box tag (see above)
+            body._spValid = false;
+            parts.push(body);
+            body.parent = body;
+        } else {
+            Body.setParts(body, parts);
+        }
+
+        Body.setStatic(body, isStatic);
+        Sleeping.set(body, isSleeping);
+        body.parent = parent;
+        _refreshRestStatic(body);
+
+        // a plain body at angle 0 still holds the vertices, velocity and
+        // bounds `_setVertices` left it (freezing or sleeping would have
+        // zeroed the velocity the bounds are padded by): both rotations would
+        // return at once, and the bounds would be recomputed to what they hold
+        if (!isPlain || body.angle !== 0) {
+            Vertices.rotate(body.vertices, body.angle, body.position);
+            Axes.rotate(body.axes, body.angle);
+            Bounds.update(body.bounds, body.vertices, body.velocity);
+        }
 
         // allow options to override the automatically calculated properties
-        Body.set(body, {
-            axes: options.axes || body.axes,
-            area: options.area || body.area,
-            mass: options.mass || body.mass,
-            inertia: options.inertia || body.inertia
-        });
+        var axes = options.axes || body.axes,
+            area = options.area || body.area,
+            mass = options.mass || body.mass,
+            inertia = options.inertia || body.inertia;
+
+        // the `axes` case of `Body.set`
+        body.axes = axes;
+        body._spValid = false;
+        Body._updateBoxTag(body);
+
+        // a plain body given no new value holds the area, mass, inertia and
+        // density `_setVertices` gave it, which `setMass` then `setInertia`
+        // would write back unchanged (`setInertia` replaces the inertia
+        // `setMass` rescales)
+        if (!isPlain || area !== body.area || mass !== body.mass || inertia !== body.inertia) {
+            body.area = area;
+            _refreshRestStatic(body);
+            Body.setMass(body, mass);
+            Body.setInertia(body, inertia);
+        }
 
         // render properties
         var defaultFillStyle = (body.isStatic ? '#14151f' : Common.choose(_defaultFillStyles)),
@@ -395,9 +475,9 @@ var Axes = require('../geometry/Axes');
             case 'axes':
                 // same assignment the default branch makes, plus the
                 // self-projection memo invalidation replacing axes needs, and
-                // the box tag, which is derived from the axes. `_initProperties`
-                // always sets `axes` last among the geometry, so this is also
-                // where a new body takes its tag on its finished geometry
+                // the box tag, which is derived from the axes.
+                // `_initProperties` makes the same three moves, last among the
+                // geometry, where a new body takes its tag
                 body.axes = value;
                 body._spValid = false;
                 Body._updateBoxTag(body);
@@ -846,6 +926,18 @@ var Axes = require('../geometry/Axes');
      * @param {vector[]} vertices
      */
     Body.setVertices = function(body, vertices) {
+        _setVertices(body, vertices, true);
+    };
+
+    /**
+     * `Body.setVertices`, which `_initProperties` runs without the box tag.
+     * @method _setVertices
+     * @private
+     * @param {body} body
+     * @param {vector[]} vertices
+     * @param {boolean} takeBoxTag
+     */
+    var _setVertices = function(body, vertices, takeBoxTag) {
         // the bounds the grid may have indexed (see Body._promoteIfIndexed)
         var bounds = body.bounds,
             minX = bounds.min.x,
@@ -880,7 +972,9 @@ var Axes = require('../geometry/Axes');
         Bounds.update(body.bounds, body.vertices, body.velocity);
 
         // both the vertices and the axes have been replaced
-        Body._updateBoxTag(body);
+        if (takeBoxTag) {
+            Body._updateBoxTag(body);
+        }
 
         Body._promoteIfIndexed(body, minX, minY, maxX, maxY);
     };
