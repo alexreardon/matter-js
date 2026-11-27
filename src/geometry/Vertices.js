@@ -80,20 +80,29 @@ var Common = require('../core/Common');
      * @return {vector} The centre point
      */
     Vertices.centre = function(vertices) {
+        // the `Vector` helpers this used (`cross`, then `add`, `mult` and
+        // `add` into the running centre, then `div`), in scalars: the same
+        // operations in the same order, without three vectors per vertex
         var area = Vertices.area(vertices, true),
-            centre = { x: 0, y: 0 },
+            centreX = 0,
+            centreY = 0,
+            vertex,
+            next,
             cross,
-            temp,
             j;
 
         for (var i = 0; i < vertices.length; i++) {
             j = (i + 1) % vertices.length;
-            cross = Vector.cross(vertices[i], vertices[j]);
-            temp = Vector.mult(Vector.add(vertices[i], vertices[j]), cross);
-            centre = Vector.add(centre, temp);
+            vertex = vertices[i];
+            next = vertices[j];
+            cross = (vertex.x * next.y) - (vertex.y * next.x);
+            centreX = centreX + (vertex.x + next.x) * cross;
+            centreY = centreY + (vertex.y + next.y) * cross;
         }
 
-        return Vector.div(centre, 6 * area);
+        var divisor = 6 * area;
+
+        return { x: centreX / divisor, y: centreY / divisor };
     };
 
     /**
