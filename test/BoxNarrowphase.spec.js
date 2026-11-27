@@ -616,6 +616,75 @@ describe('directed sweep: the fused SAT over box pairs at every relative pose', 
     });
 });
 
+// The differentials above only ask that the box path agree with the general
+// path, so they cannot see a change to the SAT's own tie and touching rules
+// where the general path lands on the same answer by another route. These
+// pairs pin the box path's output, taken from 9a32833 (perf21, before the SAT
+// was written out in `collides`). Each one changes under one of these edits:
+// `overlap1 < overlap0` made `<=` on A's axes, the same on B's axes, and
+// `overlap0 <= 0` made `< 0` (touching counted as a hit). Supports are named
+// by body and vertex index; A is built first, so it is the record's bodyA
+// whichever body is passed first.
+describe('pinned box pairs: the fused SAT\'s tie and touching rules', () => {
+    const pinned = [
+        {
+            label: 'A\'s two axes level',
+            make: () => [
+                Bodies.rectangle(728, 654, 16, 16, { angle: Math.PI / 2, isStatic: true }),
+                Bodies.rectangle(728, 654, 3, 3, { angle: -2.336323607247323 })
+            ],
+            expected: { normal: [1, -6.123233995736766e-17], depth: 10.120901553561493, supports: ['B3', 'B2'] }
+        },
+        {
+            label: 'B\'s two axes level',
+            make: () => [
+                Bodies.polygon(587, 754.4542800169438, 4, 9.358263676054776, { angle: Math.PI / 2 }),
+                Bodies.rectangle(693.9444932807237, 893.7099360693246, 203.88898656144738, 268.5113121047616)
+            ],
+            expected: { normal: [-0, -1], depth: 1.6169999999999618, supports: ['B0', 'A3'] }
+        },
+        {
+            label: 'touching, not overlapping',
+            // B is the first argument: touching is decided on the first
+            // argument's axis 0
+            callBFirst: true,
+            make: () => [
+                Bodies.rectangle(337, 409.7841111943126, 11.8843192178756, 27.71571913175285, { angle: Math.PI, isStatic: true }),
+                Bodies.rectangle(336, 394.32892651855946, 78.32443569228053, 3.1946502197533846)
+            ],
+            expected: null
+        }
+    ];
+
+    function nameVertex(vertex, bodyA, bodyB) {
+        const indexA = bodyA.vertices.indexOf(vertex);
+        return indexA >= 0 ? 'A' + indexA : 'B' + bodyB.vertices.indexOf(vertex);
+    }
+
+    it.each(pinned.map((entry) => [entry.label, entry]))('%s', (label, entry) => {
+        const [bodyA, bodyB] = entry.make();
+        expect(bodyA._boxCorners).toBeGreaterThanOrEqual(0);
+        expect(bodyB._boxCorners).toBeGreaterThanOrEqual(0);
+
+        const collision = entry.callBFirst ? Collision.collides(bodyB, bodyA) : Collision.collides(bodyA, bodyB);
+
+        if (entry.expected === null) {
+            expect(collision).toBeNull();
+            return;
+        }
+
+        expect(collision).not.toBeNull();
+        expect(collision.bodyA).toBe(bodyA);
+        // toBe is Object.is, so a -0 component must stay -0
+        expect(collision.normal.x).toBe(entry.expected.normal[0]);
+        expect(collision.normal.y).toBe(entry.expected.normal[1]);
+        expect(collision.depth).toBe(entry.expected.depth);
+        expect(collision.supportCount).toBe(entry.expected.supports.length);
+        expect(entry.expected.supports.map((_, index) => nameVertex(collision.supports[index], bodyA, bodyB)))
+            .toEqual(entry.expected.supports);
+    });
+});
+
 describe.each([
     ['axis-aligned statics', false],
     ['rotated statics', true]
