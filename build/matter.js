@@ -1,5 +1,5 @@
 /*!
- * matter-js 0.20.0-perf21 by @liabru
+ * matter-js 0.20.0-perf22 by @liabru
  * http://brm.io/matter-js/
  * License MIT
  * 
@@ -586,7 +586,19 @@ module.exports = Common;
 
     var _seededRandom = function() {
         // https://en.wikipedia.org/wiki/Linear_congruential_generator
-        Common._seed = (Common._seed * 9301 + 49297) % 233280;
+        var seed = Common._seed;
+
+        // a whole seed in [0, 233280), which is every seed the generator
+        // makes from a whole non-negative start, keeps the step a whole
+        // number below 2^32, so its remainder is taken in unsigned 32-bit
+        // integers instead of floating point. test/BodyCreate.spec.js checks
+        // that every such seed steps to the same value either way
+        if (seed >>> 0 === seed && seed < 233280) {
+            Common._seed = ((seed * 9301 + 49297) >>> 0) % 233280;
+        } else {
+            Common._seed = (seed * 9301 + 49297) % 233280;
+        }
+
         return Common._seed / 233280;
     };
 
@@ -1388,20 +1400,29 @@ var Common = __webpack_require__(0);
      * @return {vector} The centre point
      */
     Vertices.centre = function(vertices) {
+        // the `Vector` helpers this used (`cross`, then `add`, `mult` and
+        // `add` into the running centre, then `div`), in scalars: the same
+        // operations in the same order, without three vectors per vertex
         var area = Vertices.area(vertices, true),
-            centre = { x: 0, y: 0 },
+            centreX = 0,
+            centreY = 0,
+            vertex,
+            next,
             cross,
-            temp,
             j;
 
         for (var i = 0; i < vertices.length; i++) {
             j = (i + 1) % vertices.length;
-            cross = Vector.cross(vertices[i], vertices[j]);
-            temp = Vector.mult(Vector.add(vertices[i], vertices[j]), cross);
-            centre = Vector.add(centre, temp);
+            vertex = vertices[i];
+            next = vertices[j];
+            cross = (vertex.x * next.y) - (vertex.y * next.x);
+            centreX = centreX + (vertex.x + next.x) * cross;
+            centreY = centreY + (vertex.y + next.y) * cross;
         }
 
-        return Vector.div(centre, 6 * area);
+        var divisor = 6 * area;
+
+        return { x: centreX / divisor, y: centreY / divisor };
     };
 
     /**
@@ -1863,11 +1884,14 @@ var Axes = __webpack_require__(11);
      * @return {body} body
      */
     Body.create = function(options) {
+        // kept so `_initProperties` can tell that no option replaced it
+        var defaultParts = [];
+
         var defaults = {
             id: Common.nextId(),
             type: 'body',
             label: 'Body',
-            parts: [],
+            parts: defaultParts,
             plugin: {},
             angle: 0,
             vertices: (options && options.vertices) || Vertices.fromPath('L 0 0 L 40 0 L 40 40 L 0 40'),
@@ -2059,11 +2083,52 @@ var Axes = __webpack_require__(11);
             _sGrid: null
         };
 
-        var body = Common.extend(defaults, options);
+        var body = Body._extendDefaults(defaults, options);
 
-        _initProperties(body, options);
+        Body._initProperties(body, options, defaultParts);
 
         return body;
+    };
+
+    /**
+     * `Common.extend(defaults, options)`, the deep merge `Body.create` made,
+     * for the fresh defaults literal alone. It reads `options` exactly as
+     * `Common.extend` does (each value once or twice, then once more to
+     * assign or recurse, in the same order) and nests through
+     * `Common.extend` itself, so the result is the same. What it leaves out
+     * is re-reading a field of the literal before and after storing it,
+     * which runs nothing on a literal of data fields, and the argument list
+     * handling `Common.extend` needs for its other forms.
+     * test/BodyCreate.spec.js holds it to `Common.extend`.
+     * @method _extendDefaults
+     * @private
+     * @param {} defaults
+     * @param {} [options]
+     * @return {} defaults
+     */
+    Body._extendDefaults = function(defaults, options) {
+        // `Common.extend` reads a boolean second argument as its `deep` flag
+        if (!options || typeof options === 'boolean') {
+            return defaults;
+        }
+
+        for (var prop in options) {
+            if (options[prop] && options[prop].constructor === Object) {
+                var target = defaults[prop];
+
+                if (!target || target.constructor === Object) {
+                    target = target || {};
+                    defaults[prop] = target;
+                    Common.extend(target, true, options[prop]);
+                } else {
+                    defaults[prop] = options[prop];
+                }
+            } else {
+                defaults[prop] = options[prop];
+            }
+        }
+
+        return defaults;
     };
 
     /**
@@ -2092,44 +2157,100 @@ var Axes = __webpack_require__(11);
         return Body._nextCategory;
     };
 
-    /**
-     * Initialises body properties.
-     * @method _initProperties
-     * @private
-     * @param {body} body
-     * @param {} [options]
-     */
     // Hoisted out of `_initProperties`: it allocated a fresh five element array per body created.
     // The `Common.choose` call site is unchanged, so the RNG stream and the chosen colours are
     // identical.
     var _defaultFillStyles = ['#f19648', '#f5d259', '#f55a3c', '#063e7b', '#ececd1'];
 
-    var _initProperties = function(body, options) {
+    // what the default branch of `Body.set` does after its plain assignment
+    var _refreshRestStatic = function(body) {
+        if (body._restStatic === true) {
+            body._restStatic = Common._isRestingStatic(body);
+        }
+    };
+
+    /**
+     * Initialises body properties. test/BodyCreate.spec.js builds bodies
+     * through the original `Body.set` form of this function and requires
+     * every field, the id and seed streams and the key order to match.
+     * @method _initProperties
+     * @private
+     * @param {body} body
+     * @param {} [options]
+     * @param {array} defaultParts the `parts` list of the defaults literal
+     */
+    Body._initProperties = function(body, options, defaultParts) {
         options = options || {};
 
-        // init required properties (order is important)
-        Body.set(body, {
-            bounds: body.bounds || Bounds.create(body.vertices),
-            positionPrev: body.positionPrev || Vector.clone(body.position),
-            anglePrev: body.anglePrev || body.angle,
-            vertices: body.vertices,
-            parts: body.parts || [body],
-            isStatic: body.isStatic,
-            isSleeping: body.isSleeping,
-            parent: body.parent || body
-        });
+        // init required properties (order is important). Each of the two
+        // blocks below was one `Body.set(body, { ... })` call. Applied
+        // directly, in the same order: every value is read before any is
+        // applied, as the literal read them, and each goes through the setter
+        // `Body.set` dispatches its key to, or is its default branch, a plain
+        // assignment then `_refreshRestStatic`. What is gone is the literal,
+        // the `for...in`, the switch and a store keyed by a dynamic name on
+        // the body.
+        //
+        // The bounds a body is created with are read only by
+        // `_promoteIfIndexed`, which returns at once for a body in no grid
+        // index, and `_setVertices` writes all four before anything else
+        // reads them; so only a body that might be indexed computes them
+        var bounds = body.bounds || Bounds.create(body._sIndexed === true ? body.vertices : null),
+            positionPrev = body.positionPrev || Vector.clone(body.position),
+            anglePrev = body.anglePrev || body.angle,
+            vertices = body.vertices,
+            parts = body.parts || [body],
+            isStatic = body.isStatic,
+            isSleeping = body.isSleeping,
+            parent = body.parent || body;
+
+        body.bounds = bounds;
+        _refreshRestStatic(body);
+        body.positionPrev = positionPrev;
+        _refreshRestStatic(body);
+        body.anglePrev = anglePrev;
+        _refreshRestStatic(body);
+        // `Body.setVertices` without its box tag: a new body takes the tag
+        // once, on its finished geometry, in the `axes` step below. Only
+        // `Collision.collides` reads a tag, nothing in here runs user code,
+        // and `_updateBoxTag` resets all three fields before it decides, so
+        // an earlier tag can never reach the final one
+        _setVertices(body, vertices, false);
+
+        if (parts === defaultParts) {
+            // `Body.setParts` given the body's own empty list: its single-part
+            // branch, less copying and truncating an empty list, and less the
+            // box tag (see above)
+            body._spValid = false;
+            parts.push(body);
+            body.parent = body;
+        } else {
+            Body.setParts(body, parts);
+        }
+
+        Body.setStatic(body, isStatic);
+        Sleeping.set(body, isSleeping);
+        body.parent = parent;
+        _refreshRestStatic(body);
 
         Vertices.rotate(body.vertices, body.angle, body.position);
         Axes.rotate(body.axes, body.angle);
         Bounds.update(body.bounds, body.vertices, body.velocity);
 
         // allow options to override the automatically calculated properties
-        Body.set(body, {
-            axes: options.axes || body.axes,
-            area: options.area || body.area,
-            mass: options.mass || body.mass,
-            inertia: options.inertia || body.inertia
-        });
+        var axes = options.axes || body.axes,
+            area = options.area || body.area,
+            mass = options.mass || body.mass,
+            inertia = options.inertia || body.inertia;
+
+        // the `axes` case of `Body.set`
+        body.axes = axes;
+        body._spValid = false;
+        Body._updateBoxTag(body);
+        body.area = area;
+        _refreshRestStatic(body);
+        Body.setMass(body, mass);
+        Body.setInertia(body, inertia);
 
         // render properties
         var defaultFillStyle = (body.isStatic ? '#14151f' : Common.choose(_defaultFillStyles)),
@@ -2208,9 +2329,9 @@ var Axes = __webpack_require__(11);
             case 'axes':
                 // same assignment the default branch makes, plus the
                 // self-projection memo invalidation replacing axes needs, and
-                // the box tag, which is derived from the axes. `_initProperties`
-                // always sets `axes` last among the geometry, so this is also
-                // where a new body takes its tag on its finished geometry
+                // the box tag, which is derived from the axes.
+                // `_initProperties` makes the same three moves, last among the
+                // geometry, where a new body takes its tag
                 body.axes = value;
                 body._spValid = false;
                 Body._updateBoxTag(body);
@@ -2512,10 +2633,9 @@ var Axes = __webpack_require__(11);
     };
 
     /**
-     * Takes the box tag that `Collision.collides` reads to choose the fused
-     * box-box separating-axis test (`Collision._overlapBoxes`) and the
-     * closed-form support search (`Collision._findSupportsBox`): `_boxCorners`,
-     * `_boxHalf0` and `_boxHalf1` (see `Body.create`).
+     * Takes the box tag that `Collision.collides` reads to choose its fused
+     * box-box separating-axis test and closed-form support search:
+     * `_boxCorners`, `_boxHalf0` and `_boxHalf1` (see `Body.create`).
      *
      * The tag is decided by ACTUAL geometry, never by the factory that built
      * the body: four vertices, two unit and mutually orthogonal axes, one part,
@@ -2659,6 +2779,18 @@ var Axes = __webpack_require__(11);
      * @param {vector[]} vertices
      */
     Body.setVertices = function(body, vertices) {
+        _setVertices(body, vertices, true);
+    };
+
+    /**
+     * `Body.setVertices`, which `_initProperties` runs without the box tag.
+     * @method _setVertices
+     * @private
+     * @param {body} body
+     * @param {vector[]} vertices
+     * @param {boolean} takeBoxTag
+     */
+    var _setVertices = function(body, vertices, takeBoxTag) {
         // the bounds the grid may have indexed (see Body._promoteIfIndexed)
         var bounds = body.bounds,
             minX = bounds.min.x,
@@ -2693,7 +2825,9 @@ var Axes = __webpack_require__(11);
         Bounds.update(body.bounds, body.vertices, body.velocity);
 
         // both the vertices and the axes have been replaced
-        Body._updateBoxTag(body);
+        if (takeBoxTag) {
+            Body._updateBoxTag(body);
+        }
 
         Body._promoteIfIndexed(body, minX, minY, maxX, maxY);
     };
@@ -5554,11 +5688,11 @@ var Pair = __webpack_require__(9);
     var _supports = [];
 
     // Below this depth margin (world units) two box corners are treated as
-    // LEVEL along a support direction, and `Collision._findSupportsBox` makes
-    // the general search's own comparisons instead of reading the answer off
-    // the axes. It must sit far above the float error of those comparisons
-    // (~1e-11 at page coordinates) and far below any real corner separation
-    // (a box is at least a pixel on a side).
+    // LEVEL along a support direction, and the box support search in
+    // `Collision.collides` makes the general search's own comparisons instead
+    // of reading the answer off the axes. It must sit far above the float
+    // error of those comparisons (~1e-11 at page coordinates) and far below
+    // any real corner separation (a box is at least a pixel on a side).
     var _boxSupportTolerance = 1e-6;
 
     var _overlapAB = {
@@ -5595,6 +5729,14 @@ var Pair = __webpack_require__(9);
 
     /**
      * Detect collision between two bodies.
+     *
+     * A pair of boxes (both tagged by `Body._updateBoxTag`) takes a closed
+     * form for the separating-axis test and for the support search, and both
+     * are written out in this function rather than called. Each was a helper
+     * over TurboFan's per-callee inlining limit, so the box path paid real
+     * calls for them on every pair; written out, the box path calls nothing
+     * but the small helpers TurboFan inlines. Any other pair takes the general
+     * polygon code (`_overlapAxes`, `_findSupports`).
      * @method collides
      * @param {body} bodyA
      * @param {body} bodyB
@@ -5602,16 +5744,93 @@ var Pair = __webpack_require__(9);
      * @return {collision|null} A collision record if detected, otherwise null
      */
     Collision.collides = function(bodyA, bodyB, pairs) {
-        // both sides tagged by Body._updateBoxTag: the fused box-box test and
-        // the closed-form support search replace the general polygon ones
-        var isBoxPair = bodyA._boxCorners >= 0 && bodyB._boxCorners >= 0;
+        var isBoxPair = bodyA._boxCorners >= 0 && bodyB._boxCorners >= 0,
+            overlapAB,
+            axisAB,
+            overlapBA,
+            axisBA;
 
         if (isBoxPair) {
-            Collision._overlapBoxes(_overlapAB, _overlapBA, bodyA, bodyB);
+            // The separating-axis test for two boxes, fused over their four
+            // axes. The general test projects every corner of the other body
+            // onto each axis. For a box that projection is closed form: centred
+            // on the body's `position`, with radius
+            // `half0 * |axis . axis0| + half1 * |axis . axis1|`. So the overlap
+            // on axis `i` of A is
+            // `halfA_i + (halfB0 * |R[i][0]| + halfB1 * |R[i][1]|) - |delta . axisA_i|`,
+            // where `R[i][j] = axisA_i . axisB_j` is shared by all four tests,
+            // and no vertex is read at all.
+            //
+            // It decides as two `_overlapAxes` calls do: the same axis objects,
+            // the same tie rule (the lower axis index wins a tie), and the same
+            // early outs. The overlap itself differs from the general reduction
+            // in its last bits, because it is computed from `position` and the
+            // half extents rather than from the vertices (the perf19
+            // re-baseline). A box never reads or fills the `_selfProjection`
+            // memo; the memo stays for every pair with a side that is not a box.
+            var axesA = bodyA.axes,
+                axesB = bodyB.axes,
+                axisA0 = axesA[0],
+                axisA1 = axesA[1],
+                axisB0 = axesB[0],
+                axisB1 = axesB[1],
+                axisA0X = axisA0.x,
+                axisA0Y = axisA0.y,
+                axisA1X = axisA1.x,
+                axisA1Y = axisA1.y,
+                axisB0X = axisB0.x,
+                axisB0Y = axisB0.y,
+                axisB1X = axisB1.x,
+                axisB1Y = axisB1.y,
+                halfA0 = bodyA._boxHalf0,
+                halfA1 = bodyA._boxHalf1,
+                halfB0 = bodyB._boxHalf0,
+                halfB1 = bodyB._boxHalf1,
+                boxDeltaX = bodyB.position.x - bodyA.position.x,
+                boxDeltaY = bodyB.position.y - bodyA.position.y,
+                r00 = Math.abs(axisA0X * axisB0X + axisA0Y * axisB0Y),
+                r01 = Math.abs(axisA0X * axisB1X + axisA0Y * axisB1Y),
+                r10 = Math.abs(axisA1X * axisB0X + axisA1Y * axisB0Y),
+                r11 = Math.abs(axisA1X * axisB1X + axisA1Y * axisB1Y),
+                overlap0 = halfA0 + (halfB0 * r00 + halfB1 * r01) - Math.abs(boxDeltaX * axisA0X + boxDeltaY * axisA0Y),
+                overlap1;
 
-            // `_overlapBA` is not written when `_overlapAB` already separates
-            if (_overlapAB.overlap <= 0 || _overlapBA.overlap <= 0) {
+            if (overlap0 <= 0) {
                 return null;
+            }
+
+            overlap1 = halfA1 + (halfB0 * r10 + halfB1 * r11) - Math.abs(boxDeltaX * axisA1X + boxDeltaY * axisA1Y);
+
+            if (overlap1 < overlap0) {
+                if (overlap1 <= 0) {
+                    return null;
+                }
+
+                overlapAB = overlap1;
+                axisAB = axisA1;
+            } else {
+                overlapAB = overlap0;
+                axisAB = axisA0;
+            }
+
+            overlap0 = halfB0 + (halfA0 * r00 + halfA1 * r10) - Math.abs(boxDeltaX * axisB0X + boxDeltaY * axisB0Y);
+
+            if (overlap0 <= 0) {
+                return null;
+            }
+
+            overlap1 = halfB1 + (halfA0 * r01 + halfA1 * r11) - Math.abs(boxDeltaX * axisB1X + boxDeltaY * axisB1Y);
+
+            if (overlap1 < overlap0) {
+                if (overlap1 <= 0) {
+                    return null;
+                }
+
+                overlapBA = overlap1;
+                axisBA = axisB1;
+            } else {
+                overlapBA = overlap0;
+                axisBA = axisB0;
             }
         } else {
             Collision._overlapAxes(_overlapAB, bodyA, bodyB.vertices, bodyA.axes);
@@ -5625,6 +5844,11 @@ var Pair = __webpack_require__(9);
             if (_overlapBA.overlap <= 0) {
                 return null;
             }
+
+            overlapAB = _overlapAB.overlap;
+            axisAB = _overlapAB.axis;
+            overlapBA = _overlapBA.overlap;
+            axisBA = _overlapBA.axis;
         }
 
         // Reuse collision records for gc efficiency. The live pair's record is
@@ -5672,18 +5896,19 @@ var Pair = __webpack_require__(9);
         bodyA = collision.bodyA;
         bodyB = collision.bodyB;
 
-        var minOverlap;
+        var depth,
+            minAxis;
 
-        if (_overlapAB.overlap < _overlapBA.overlap) {
-            minOverlap = _overlapAB;
+        if (overlapAB < overlapBA) {
+            depth = overlapAB;
+            minAxis = axisAB;
         } else {
-            minOverlap = _overlapBA;
+            depth = overlapBA;
+            minAxis = axisBA;
         }
 
         var normal = collision.normal,
             supports = collision.supports,
-            depth = minOverlap.overlap,
-            minAxis = minOverlap.axis,
             normalX = minAxis.x,
             normalY = minAxis.y,
             deltaX = bodyB.position.x - bodyA.position.x,
@@ -5700,161 +5925,136 @@ var Pair = __webpack_require__(9);
 
         collision.depth = depth;
 
-        // find support points, there is always either exactly one or two
-        var supportsB = isBoxPair
-                ? Collision._findSupportsBox(bodyA, bodyB, normal, 1)
-                : Collision._findSupports(bodyA, bodyB, normal, 1),
-            supportCount = 0;
+        // find support points, there is always either exactly one or two: the
+        // supports of bodyB inside bodyA first (direction 1), then, while fewer
+        // than two were found, the supports of bodyA inside bodyB (direction
+        // -1). Every search writes the shared `_supports` array, so the edge
+        // case below reads the LAST search's first support, as it always has
+        var supportCount = 0;
 
-        // find the supports from bodyB that are inside bodyA. Both points are
-        // always tested against the same vertex set, so one fused walk shares
-        // every edge's loads and deltas between them
-        var containsB = Collision._containsPair(bodyA.vertices, supportsB[0], supportsB[1]);
+        for (var side = 0; side < 2 && supportCount < 2; side++) {
+            var searchBody = side === 0 ? bodyB : bodyA,
+                insideBody = side === 0 ? bodyA : bodyB,
+                direction = side === 0 ? 1 : -1;
 
-        if ((containsB & 1) !== 0) {
-            supports[supportCount++] = supportsB[0];
-        }
+            if (isBoxPair) {
+                // The support search for a box in closed form. It picks the
+                // SAME two vertex objects, in the SAME order, as
+                // `_findSupports`, so contacts, their identity matching in
+                // `Pair.update`, and the solver's contact order are unchanged.
+                //
+                // Along the search direction `n`, each side of axis `k` moves a
+                // corner `half_k * (n . axis_k)` deeper, so the deepest corner
+                // is on the positive side of both dot products, and its deeper
+                // neighbour is across the axis whose side costs less depth
+                // (`margin_k = half_k * |n . axis_k|`). The vertex a side pair
+                // names is read from `_boxCorners`.
+                //
+                // That reading is trusted only where the hill-climb's own float
+                // comparisons cannot disagree with it. A margin under
+                // `_boxSupportTolerance` is a tie the general search settles by
+                // rounding and by vertex index, so there this makes the general
+                // search's own comparisons on the two candidates alone. That is
+                // every contact whose normal is this box's own face normal,
+                // where the two corners of the face are level along it.
+                var searchAxes = searchBody.axes,
+                    searchAxis0 = searchAxes[0],
+                    searchAxis1 = searchAxes[1],
+                    searchNormalX = normal.x * direction,
+                    searchNormalY = normal.y * direction,
+                    dot0 = searchNormalX * searchAxis0.x + searchNormalY * searchAxis0.y,
+                    dot1 = searchNormalX * searchAxis1.x + searchNormalY * searchAxis1.y,
+                    margin0 = searchBody._boxHalf0 * (dot0 < 0 ? -dot0 : dot0),
+                    margin1 = searchBody._boxHalf1 * (dot1 < 0 ? -dot1 : dot1),
+                    corners = searchBody._boxCorners,
+                    side0 = dot0 > 0 ? 1 : 0,
+                    side1 = dot1 > 0 ? 2 : 0,
+                    searchVertices = searchBody.vertices;
 
-        if ((containsB & 2) !== 0) {
-            supports[supportCount++] = supportsB[1];
-        }
+                if (margin0 > _boxSupportTolerance && margin1 > _boxSupportTolerance) {
+                    var deepestIndex = (corners >> ((side0 | side1) << 1)) & 3;
 
-        // find the supports from bodyA that are inside bodyB
-        if (supportCount < 2) {
-            var supportsA = isBoxPair
-                ? Collision._findSupportsBox(bodyB, bodyA, normal, -1)
-                : Collision._findSupports(bodyB, bodyA, normal, -1);
+                    if (margin0 + _boxSupportTolerance < margin1) {
+                        _supports[0] = searchVertices[deepestIndex];
+                        _supports[1] = searchVertices[(corners >> (((side0 ^ 1) | side1) << 1)) & 3];
+                    } else if (margin1 + _boxSupportTolerance < margin0) {
+                        _supports[0] = searchVertices[deepestIndex];
+                        _supports[1] = searchVertices[(corners >> ((side0 | (side1 ^ 2)) << 1)) & 3];
+                    } else {
+                        // both neighbours are level with each other
+                        Collision._supportsBesideDeepest(insideBody, searchVertices, deepestIndex, searchNormalX, searchNormalY);
+                    }
+                } else if (margin1 > _boxSupportTolerance || margin0 > _boxSupportTolerance) {
+                    // two level corners: across axis 0 when margin 1 is the
+                    // live one, across axis 1 otherwise. The general search
+                    // scans in index order and replaces only on a strictly
+                    // smaller distance, so the deeper corner wins by the
+                    // search's own distance expression and the lower index wins
+                    // an exact tie
+                    var levelIndexA = margin1 > _boxSupportTolerance ? (corners >> (side1 << 1)) & 3 : (corners >> (side0 << 1)) & 3,
+                        levelIndexB = margin1 > _boxSupportTolerance ? (corners >> ((1 | side1) << 1)) & 3 : (corners >> ((side0 | 2) << 1)) & 3,
+                        insidePositionX = insideBody.position.x,
+                        insidePositionY = insideBody.position.y,
+                        lowerVertex = searchVertices[levelIndexA < levelIndexB ? levelIndexA : levelIndexB],
+                        upperVertex = searchVertices[levelIndexA < levelIndexB ? levelIndexB : levelIndexA];
 
-            if (supportCount === 0) {
-                // nothing the first test can do takes the count to 2, so the
-                // second test always runs and the fused walk is free here too
-                var containsA = Collision._containsPair(bodyB.vertices, supportsA[0], supportsA[1]);
-
-                if ((containsA & 1) !== 0) {
-                    supports[supportCount++] = supportsA[0];
-                }
-
-                if ((containsA & 2) !== 0) {
-                    supports[supportCount++] = supportsA[1];
+                    if (searchNormalX * (insidePositionX - upperVertex.x) + searchNormalY * (insidePositionY - upperVertex.y)
+                        < searchNormalX * (insidePositionX - lowerVertex.x) + searchNormalY * (insidePositionY - lowerVertex.y)) {
+                        _supports[0] = upperVertex;
+                        _supports[1] = lowerVertex;
+                    } else {
+                        _supports[0] = lowerVertex;
+                        _supports[1] = upperVertex;
+                    }
+                } else {
+                    // both margins inside the tolerance: a box too small to
+                    // reason about
+                    Collision._findSupports(insideBody, searchBody, normal, direction);
                 }
             } else {
-                // entering with one support already, the second test can be
-                // skipped outright, which beats sharing the walk with it
-                if (Vertices.contains(bodyB.vertices, supportsA[0])) {
-                    supports[supportCount++] = supportsA[0];
+                Collision._findSupports(insideBody, searchBody, normal, direction);
+            }
+
+            var supportA = _supports[0],
+                supportB = _supports[1],
+                insideVertices = insideBody.vertices;
+
+            if (supportCount === 0) {
+                // both points are always tested against the same vertex set,
+                // so one fused walk shares every edge's loads and deltas
+                // between them
+                var contained = Collision._containsPair(insideVertices, supportA, supportB);
+
+                if ((contained & 1) !== 0) {
+                    supports[supportCount++] = supportA;
                 }
 
-                if (supportCount < 2 && Vertices.contains(bodyB.vertices, supportsA[1])) {
-                    supports[supportCount++] = supportsA[1];
+                if ((contained & 2) !== 0) {
+                    supports[supportCount++] = supportB;
+                }
+            } else {
+                // entering with one support already (only on the second
+                // side), the second test can be skipped outright, which beats
+                // sharing the walk with it
+                if (Vertices.contains(insideVertices, supportA)) {
+                    supports[supportCount++] = supportA;
+                }
+
+                if (supportCount < 2 && Vertices.contains(insideVertices, supportB)) {
+                    supports[supportCount++] = supportB;
                 }
             }
         }
 
         // account for the edge case of overlapping but no vertex containment
         if (supportCount === 0) {
-            supports[supportCount++] = supportsB[0];
+            supports[supportCount++] = _supports[0];
         }
 
         // update support count
         collision.supportCount = supportCount;
 
         return collision;
-    };
-
-    /**
-     * The separating-axis test for two boxes (both tagged by
-     * `Body._updateBoxTag`), fused over their four axes.
-     *
-     * The general test projects every corner of the other body onto each axis.
-     * For a box that projection is closed form: centred on the body's
-     * `position`, with radius `half0 * |axis . axis0| + half1 * |axis . axis1|`.
-     * So the overlap on axis `i` of A is
-     * `halfA_i + (halfB0 * |R[i][0]| + halfB1 * |R[i][1]|) - |delta . axisA_i|`,
-     * where `R[i][j] = axisA_i . axisB_j` is shared by all four tests, and no
-     * vertex is read at all.
-     *
-     * Writes the same `{ overlap, axis }` results two `_overlapAxes` calls
-     * write: the same axis objects, the same tie rule (the lower axis index
-     * wins a tie), and the same early out (`resultBA` is not written when
-     * `resultAB` already separates). The overlap itself differs from the
-     * general reduction in its last bits, because it is computed from
-     * `position` and the half extents rather than from the vertices, so this is
-     * a RE-BASELINE and not a bit-identical rewrite.
-     *
-     * A box never reads or fills the `_selfProjection` memo on this path; the
-     * memo stays for every pair with a side that is not a box.
-     * @method _overlapBoxes
-     * @private
-     * @param {object} resultAB B projected onto the axes of A
-     * @param {object} resultBA A projected onto the axes of B
-     * @param {body} bodyA
-     * @param {body} bodyB
-     */
-    Collision._overlapBoxes = function(resultAB, resultBA, bodyA, bodyB) {
-        var axesA = bodyA.axes,
-            axesB = bodyB.axes,
-            axisA0 = axesA[0],
-            axisA1 = axesA[1],
-            axisB0 = axesB[0],
-            axisB1 = axesB[1],
-            axisA0X = axisA0.x,
-            axisA0Y = axisA0.y,
-            axisA1X = axisA1.x,
-            axisA1Y = axisA1.y,
-            axisB0X = axisB0.x,
-            axisB0Y = axisB0.y,
-            axisB1X = axisB1.x,
-            axisB1Y = axisB1.y,
-            halfA0 = bodyA._boxHalf0,
-            halfA1 = bodyA._boxHalf1,
-            halfB0 = bodyB._boxHalf0,
-            halfB1 = bodyB._boxHalf1,
-            deltaX = bodyB.position.x - bodyA.position.x,
-            deltaY = bodyB.position.y - bodyA.position.y,
-            r00 = Math.abs(axisA0X * axisB0X + axisA0Y * axisB0Y),
-            r01 = Math.abs(axisA0X * axisB1X + axisA0Y * axisB1Y),
-            r10 = Math.abs(axisA1X * axisB0X + axisA1Y * axisB0Y),
-            r11 = Math.abs(axisA1X * axisB1X + axisA1Y * axisB1Y),
-            overlap0 = halfA0 + (halfB0 * r00 + halfB1 * r01) - Math.abs(deltaX * axisA0X + deltaY * axisA0Y),
-            overlap1;
-
-        if (overlap0 <= 0) {
-            resultAB.axis = axisA0;
-            resultAB.overlap = overlap0;
-            return;
-        }
-
-        overlap1 = halfA1 + (halfB0 * r10 + halfB1 * r11) - Math.abs(deltaX * axisA1X + deltaY * axisA1Y);
-
-        if (overlap1 < overlap0) {
-            resultAB.axis = axisA1;
-            resultAB.overlap = overlap1;
-
-            if (overlap1 <= 0) {
-                return;
-            }
-        } else {
-            resultAB.axis = axisA0;
-            resultAB.overlap = overlap0;
-        }
-
-        overlap0 = halfB0 + (halfA0 * r00 + halfA1 * r10) - Math.abs(deltaX * axisB0X + deltaY * axisB0Y);
-
-        if (overlap0 <= 0) {
-            resultBA.axis = axisB0;
-            resultBA.overlap = overlap0;
-            return;
-        }
-
-        overlap1 = halfB1 + (halfA0 * r01 + halfA1 * r11) - Math.abs(deltaX * axisB1X + deltaY * axisB1Y);
-
-        if (overlap1 < overlap0) {
-            resultBA.axis = axisB1;
-            resultBA.overlap = overlap1;
-        } else {
-            resultBA.axis = axisB0;
-            resultBA.overlap = overlap0;
-        }
     };
 
     /**
@@ -6120,88 +6320,11 @@ var Pair = __webpack_require__(9);
     };
 
     /**
-     * The support search for a box (tagged by `Body._updateBoxTag`) in closed
-     * form. It returns the SAME two vertex objects, in the SAME order, as
-     * `Collision._findSupports`, so contacts, their identity matching in
-     * `Pair.update`, and the solver's contact order are all unchanged.
-     *
-     * Along the search direction `n`, each side of axis `k` moves a corner
-     * `half_k * (n . axis_k)` deeper, so the deepest corner is on the positive
-     * side of both dot products, and its deeper neighbour is across the axis
-     * whose side costs less depth (`margin_k = half_k * |n . axis_k|`). The
-     * vertex a side pair names is read from `_boxCorners`.
-     *
-     * That reading is trusted only where the hill-climb's own float
-     * comparisons cannot disagree with it. A margin under
-     * `_boxSupportTolerance` is a tie the general search settles by
-     * rounding and by vertex index, so there this makes the general search's
-     * own comparisons on the two candidates alone. That is every contact whose
-     * normal is this box's own face normal, where the two corners of the face
-     * are level along it.
-     * @method _findSupportsBox
-     * @private
-     * @param {body} bodyA
-     * @param {body} bodyB
-     * @param {vector} normal
-     * @param {number} direction
-     * @return [vector]
-     */
-    Collision._findSupportsBox = function(bodyA, bodyB, normal, direction) {
-        var axes = bodyB.axes,
-            axis0 = axes[0],
-            axis1 = axes[1],
-            normalX = normal.x * direction,
-            normalY = normal.y * direction,
-            dot0 = normalX * axis0.x + normalY * axis0.y,
-            dot1 = normalX * axis1.x + normalY * axis1.y,
-            margin0 = bodyB._boxHalf0 * (dot0 < 0 ? -dot0 : dot0),
-            margin1 = bodyB._boxHalf1 * (dot1 < 0 ? -dot1 : dot1),
-            tolerance = _boxSupportTolerance,
-            corners = bodyB._boxCorners,
-            side0 = dot0 > 0 ? 1 : 0,
-            side1 = dot1 > 0 ? 2 : 0,
-            vertices = bodyB.vertices,
-            deepestIndex,
-            partnerIndex;
-
-        if (margin0 > tolerance && margin1 > tolerance) {
-            deepestIndex = (corners >> ((side0 | side1) << 1)) & 3;
-
-            if (margin0 + tolerance < margin1) {
-                partnerIndex = (corners >> (((side0 ^ 1) | side1) << 1)) & 3;
-            } else if (margin1 + tolerance < margin0) {
-                partnerIndex = (corners >> ((side0 | (side1 ^ 2)) << 1)) & 3;
-            } else {
-                // both neighbours are level with each other
-                return Collision._supportsBesideDeepest(bodyA, vertices, deepestIndex, normalX, normalY);
-            }
-
-            _supports[0] = vertices[deepestIndex];
-            _supports[1] = vertices[partnerIndex];
-
-            return _supports;
-        }
-
-        if (margin1 > tolerance) {
-            // the two corners across axis 0 are level
-            return Collision._supportsFromLevelPair(bodyA, vertices,
-                (corners >> (side1 << 1)) & 3, (corners >> ((1 | side1) << 1)) & 3, normalX, normalY);
-        }
-
-        if (margin0 > tolerance) {
-            // the two corners across axis 1 are level
-            return Collision._supportsFromLevelPair(bodyA, vertices,
-                (corners >> (side0 << 1)) & 3, (corners >> ((side0 | 2) << 1)) & 3, normalX, normalY);
-        }
-
-        // both margins inside the tolerance: a box too small to reason about
-        return Collision._findSupports(bodyA, bodyB, normal, direction);
-    };
-
-    /**
      * The general search's last step, verbatim, for a deepest vertex already
      * known: of its two neighbours, the next one wins only when strictly
-     * deeper.
+     * deeper. The box support search in `Collision.collides` calls it when
+     * both neighbours of the deepest corner are level, which is rare enough
+     * to stay a call.
      * @method _supportsBesideDeepest
      * @private
      * @param {body} bodyA
@@ -6225,39 +6348,6 @@ var Pair = __webpack_require__(9);
             _supports[1] = vertexB;
         } else {
             _supports[1] = vertexC;
-        }
-
-        return _supports;
-    };
-
-    /**
-     * Two level corners, one of which the general search picks as deepest and
-     * the other as its partner. The search scans in index order and replaces
-     * only on a strictly smaller distance, so the deeper one wins by the
-     * search's own distance expression and the lower index wins an exact tie.
-     * @method _supportsFromLevelPair
-     * @private
-     * @param {body} bodyA
-     * @param {vertices} vertices
-     * @param {number} indexA
-     * @param {number} indexB
-     * @param {number} normalX
-     * @param {number} normalY
-     * @return [vector]
-     */
-    Collision._supportsFromLevelPair = function(bodyA, vertices, indexA, indexB, normalX, normalY) {
-        var bodyAPositionX = bodyA.position.x,
-            bodyAPositionY = bodyA.position.y,
-            lower = vertices[indexA < indexB ? indexA : indexB],
-            upper = vertices[indexA < indexB ? indexB : indexA];
-
-        if (normalX * (bodyAPositionX - upper.x) + normalY * (bodyAPositionY - upper.y)
-            < normalX * (bodyAPositionX - lower.x) + normalY * (bodyAPositionY - lower.y)) {
-            _supports[0] = upper;
-            _supports[1] = lower;
-        } else {
-            _supports[0] = lower;
-            _supports[1] = upper;
         }
 
         return _supports;
@@ -12440,9 +12530,10 @@ var Body = __webpack_require__(4);
                         // solve resting collision constraints using Erin Catto's method (GDC08)
                         // impulse constraint tends to 0
                         var contactNormalImpulse = cNormalImpulse[c];
-                        cNormalImpulse[c] = contactNormalImpulse + normalImpulse;
-                        if (cNormalImpulse[c] > 0) cNormalImpulse[c] = 0;
-                        normalImpulse = cNormalImpulse[c] - contactNormalImpulse;
+                        var nextNormalImpulse = contactNormalImpulse + normalImpulse;
+                        if (nextNormalImpulse > 0) nextNormalImpulse = 0;
+                        cNormalImpulse[c] = nextNormalImpulse;
+                        normalImpulse = nextNormalImpulse - contactNormalImpulse;
                     }
 
                     // handle high velocity and resting collisions separately
@@ -12453,10 +12544,11 @@ var Body = __webpack_require__(4);
                         // solve resting collision constraints using Erin Catto's method (GDC08)
                         // tangent impulse tends to -tangentSpeed or +tangentSpeed
                         var contactTangentImpulse = cTangentImpulse[c];
-                        cTangentImpulse[c] = contactTangentImpulse + tangentImpulse;
-                        if (cTangentImpulse[c] < -maxFriction) cTangentImpulse[c] = -maxFriction;
-                        if (cTangentImpulse[c] > maxFriction) cTangentImpulse[c] = maxFriction;
-                        tangentImpulse = cTangentImpulse[c] - contactTangentImpulse;
+                        var nextTangentImpulse = contactTangentImpulse + tangentImpulse;
+                        if (nextTangentImpulse < -maxFriction) nextTangentImpulse = -maxFriction;
+                        if (nextTangentImpulse > maxFriction) nextTangentImpulse = maxFriction;
+                        cTangentImpulse[c] = nextTangentImpulse;
+                        tangentImpulse = nextTangentImpulse - contactTangentImpulse;
                     }
 
                     // total impulse from contact
@@ -13021,7 +13113,7 @@ var Common = __webpack_require__(0);
      * @readOnly
      * @type {String}
      */
-    Matter.version =  true ? "0.20.0-perf21" : undefined;
+    Matter.version =  true ? "0.20.0-perf22" : undefined;
 
     /**
      * A list of plugin dependencies to be installed. These are normally set and installed through `Matter.use`.
